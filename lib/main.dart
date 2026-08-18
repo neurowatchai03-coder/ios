@@ -4,10 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
 import 'register_screen.dart';
 import 'dashboard.dart';
+import 'ai_service.dart';
 
 // Only import workmanager on Android
 import 'package:workmanager/workmanager.dart' as wm
@@ -56,7 +59,6 @@ frequency: const Duration(minutes: 15),
 constraints: wm.Constraints(
 networkType: wm.NetworkType.connected,
 ),
-existingWorkPolicy: wm.ExistingWorkPolicy.keep,
 );
 } catch (e) {
 debugPrint("WorkManager error: $e");
@@ -73,7 +75,6 @@ WidgetsFlutterBinding.ensureInitialized();
 // Keep Android navigation buttons visible
 await SystemChrome.setEnabledSystemUIMode(
 SystemUiMode.edgeToEdge,
-
 );
 
 await Firebase.initializeApp();
@@ -127,18 +128,25 @@ _initAndNavigate();
 Future<void> _initAndNavigate() async {
 try {
 final prefs = await SharedPreferences.getInstance();
-final loggedIn  = prefs.getBool("loggedIn")   ?? false;
+final loggedIn = prefs.getBool("loggedIn") ?? false;
 final userEmail = prefs.getString("userEmail") ?? "";
-final userName  = prefs.getString("userName")  ?? "";
+final userName = prefs.getString("userName") ?? "";
 
 if (loggedIn && userEmail.isNotEmpty) {
+// ✅ SIMPLIFIED: No more permission dialog, directly show dashboard
+if (!mounted) return;
+
+// ✅ Wellness analysis listener is now exclusively in ContentAnalysisTab
+// (Removed duplicate here to prevent conflicts)
+
 // Android-only background tasks
 if (defaultTargetPlatform == TargetPlatform.android) {
 await ensureBackgroundTask();
+// ✅ Notify Android about login (starts services)
 await notifyUserLoggedIn();
 }
 
-if (!mounted) return;
+// ✅ Go directly to Dashboard
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(
 builder: (_) => Dashboard(
@@ -148,11 +156,13 @@ userName: userName,
 ),
 );
 } else if (userEmail.isNotEmpty) {
+// User has email but not logged in
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(builder: (_) => const LoginScreen()),
 );
 } else {
+// No user data, go to register
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(builder: (_) => const RegisterScreen()),

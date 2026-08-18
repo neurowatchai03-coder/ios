@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ScreeBit</string>
+    <string name="accessibility_service_description">
+        NeuroTrack monitors your searches and content to provide real-time wellness insights.
+        Analysis happens locally on your phone and is never shared with third parties.
+    </string>
+    <string name="content_analysis_title">Content Analysis</string>
+    <string name="content_analysis_subtitle">Real-time wellness monitoring</string>
+    <string name="privacy_commitment_title">🔒 Privacy First</string>
+    <string name="privacy_note">We read text from your screen, analyze it locally, and never send your searches to servers.</string>
+    <string name="app_timer_enforcement_service_name">App Timer Enforcement</string>
+    <string name="app_timer_enforcement_service_description">Monitors app timers and enforces time limits</string>
+</resources>

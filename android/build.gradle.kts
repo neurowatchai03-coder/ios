@@ -1,5 +1,10 @@
-import org.gradle.api.tasks.Delete
-import org.gradle.api.file.Directory
+plugins {
+    id("com.android.application") apply false
+    id("com.android.library") apply false
+    id("org.jetbrains.kotlin.android") apply false
+    id("com.google.gms.google-services") version "4.4.2" apply false
+    id("dev.flutter.flutter-gradle-plugin") apply false
+}
 
 allprojects {
 
@@ -11,7 +16,7 @@ allprojects {
     }
 }
 
-val newBuildDir: Directory =
+val newBuildDir: org.gradle.api.file.Directory =
     rootProject.layout.buildDirectory
         .dir("../../build")
         .get()
@@ -22,7 +27,7 @@ rootProject.layout.buildDirectory
 subprojects {
 
     val newSubprojectBuildDir:
-            Directory =
+            org.gradle.api.file.Directory =
         newBuildDir.dir(project.name)
 
     project.layout.buildDirectory
@@ -36,7 +41,7 @@ subprojects {
     )
 }
 
-tasks.register<Delete>("clean") {
+tasks.register<org.gradle.api.tasks.Delete>("clean") {
 
     delete(
         rootProject.layout.buildDirectory

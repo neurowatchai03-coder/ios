@@ -3,15 +3,33 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import 'services/email_service.dart';
+
 // ─────────────────────────────────────────────────────────────────────────────
-// SHARED MODELS (imported by both files)
+// THEME CONSTANTS
+// ─────────────────────────────────────────────────────────────────────────────
+const Color _bgDarkest = Color(0xFF040B16);
+const Color _bgLighter = Color(0xFF0F203C);
+const Color _accentCyan = Color(0xFF00D4FF);
+const Color _accentPurple = Color(0xFF9D4EDD);
+const Color _textPrimary = Colors.white;
+const Color _textSecondary = Color(0xFF8E9EBB);
+final Color _cardBg = const Color(0xFF132A4A).withOpacity(0.5);
+const Color _cardBorder = Color(0xFF1E3D6B);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SHARED MODELS
 // ─────────────────────────────────────────────────────────────────────────────
 
 enum StatusLevel { good, moderate, bad, neutral }
+enum ShareStatus { pending, accepted, rejected }
+enum RelationshipAction {
+  share,
+  request,
+}
+
 
 class AppRow {
   final String packageName;
@@ -47,6 +65,27 @@ class ChipData {
   });
 }
 
+class SharerInfo {
+  final String email;
+  final String name;
+  final ShareStatus status;
+  const SharerInfo({required this.email, required this.name, required this.status});
+}
+
+class ShareRequestInfo {
+  final String email;
+  final String name;
+  final ShareStatus status;
+  final RelationshipAction action;
+
+  const ShareRequestInfo({
+    required this.email,
+    required this.name,
+    required this.status,
+    required this.action,
+  });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LOVED ONES TAB
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,52 +105,95 @@ class LovedOnesTab extends StatefulWidget {
 }
 
 class _LovedOnesTabState extends State<LovedOnesTab> {
-  final _shareEmailCtrl    = TextEditingController();
-  final _receiveEmailCtrl  = TextEditingController();
-  final _receivePasswordCtrl = TextEditingController();
+  final _emailsInput = TextEditingController();
 
-  bool   _receiveObscure    = true;
-  bool   _shareLoading      = false;
-  String _shareError        = "";
-  String _shareSuccess      = "";
-  List<String> _sharingWith = [];
+  Future<String> _getUserName(String email) async {
+    final cached = _nameCache[email];
 
-  bool   _receiveConnecting  = false;
-  bool   _receiveLiveActive  = false;
-  String _receiveError       = "";
+    if (cached != null && cached.isNotEmpty) {
+      return cached;
+    }
+
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection("users")
+          .doc(email)
+          .get();
+
+      final name = (doc.data()?["name"] as String?) ?? email;
+
+      _nameCache[email] = name;
+
+      return name;
+    } catch (_) {
+      return email;
+    }
+  }
+
+  // ── Request state ──────────────────────────────────────────────────────────
+  bool _shareMyReport = true;
+  bool _requestTheirReport = false;
+  bool _addLoading = false;
+  String _addError = "";
+  String _addSuccess = "";
+
+  // ── Incoming requests ──────────────────────────────────────────────────────
+  StreamSubscription? _incomingSub;
+  List<ShareRequestInfo> _incomingRequests = [];
+  bool _incomingLoading = true;
+  final Map<String, String> _nameCache = {};
+
+  // ── Outgoing requests ──────────────────────────────────────────────────────
+  StreamSubscription? _outgoingSub;
+  List<ShareRequestInfo> _outgoingRequests = [];
+  bool _outgoingLoading = true;
+
+  // ── Accepted shares ────────────────────────────────────────────────────────
+  List<SharerInfo> _viewingList = [];
+  List<SharerInfo> _sharingList = [];
+
+  // ── Currently-viewed person's report ───────────────────────────────────────
+  String? _viewingEmail;
+  String _receivedPersonName = "";
+  String _viewingError = "";
   List<AppRow> _receivedRows = [];
   Map<String, dynamic> _receivedIconsMap = {};
-  String _receivedLastUpdated   = "";
-  String _receivedPersonName    = "";
-  StreamSubscription? _receiveSub;
-  int?   _receivedTotalMins;
-  int?   _receivedPickups;
-  int?   _receivedFocusMinutes;
+  Map<String, dynamic> _cachedPrimaryIcons = {};
+  String _receivedLastUpdated = "";
+  StreamSubscription? _reportSub;
+  int? _receivedTotalMins;
+  int? _receivedPickups;
+  int? _receivedFocusMinutes;
   String? _receivedScreenTimeStatus;
   String? _receivedFocusTimeStatus;
   String? _receivedSleepImpactStatus;
   String _receivedRawReport = "";
 
-  bool _shareExpanded   = false;
-  bool _receiveExpanded = false;
+  DateTime _selectedReportDate = DateTime.now();
   bool _receivedOthersExpanded = false;
 
   @override
   void initState() {
     super.initState();
-    _loadSharingWith();
+    _listenIncomingRequests();
+    _listenOutgoingRequests();
   }
 
   @override
   void dispose() {
-    _receiveSub?.cancel();
-    _shareEmailCtrl.dispose();
-    _receiveEmailCtrl.dispose();
-    _receivePasswordCtrl.dispose();
+    _incomingSub?.cancel();
+    _outgoingSub?.cancel();
+    _reportSub?.cancel();
+    _emailsInput.dispose();
     super.dispose();
   }
 
   // ── Helpers ────────────────────────────────────────────────────────────────
+
+  bool _isToday(DateTime date) {
+    final now = DateTime.now();
+    return date.year == now.year && date.month == now.month && date.day == now.day;
+  }
 
   String _fmtMins(int mins) {
     final h = mins ~/ 60;
@@ -120,20 +202,82 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     return "${h}:${m.toString().padLeft(2, '0')}";
   }
 
+  String _formatDate(DateTime date) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final yesterday = today.subtract(const Duration(days: 1));
+    final targetDate = DateTime(date.year, date.month, date.day);
+
+    if (targetDate == today) return "Today";
+    if (targetDate == yesterday) return "Yesterday";
+    return "${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
+  }
+
+  static const Map<String, int> _monthAbbrev = {
+    'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
+  };
+
+  DateTime? _parseNonIsoTimestamp(String raw) {
+    final match = RegExp(
+      r'^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})',
+    ).firstMatch(raw.trim());
+    if (match == null) return null;
+
+    final day = int.tryParse(match.group(1)!);
+    final monthName = match.group(2)!.toLowerCase().substring(0, 3);
+    final month = _monthAbbrev[monthName];
+    final year = int.tryParse(match.group(3)!);
+    final hour = int.tryParse(match.group(4)!);
+    final minute = int.tryParse(match.group(5)!);
+    final second = int.tryParse(match.group(6)!);
+
+    if (day == null || month == null || year == null ||
+        hour == null || minute == null || second == null) {
+      return null;
+    }
+    return DateTime(year, month, day, hour, minute, second);
+  }
+
+  DateTime? _parseLastUpdated() {
+    if (_receivedLastUpdated.isEmpty) return null;
+    final iso = DateTime.tryParse(_receivedLastUpdated);
+    if (iso != null) return iso;
+    return _parseNonIsoTimestamp(_receivedLastUpdated);
+  }
+
+  String _reportDateLabel() {
+    if (!_isToday(_selectedReportDate)) {
+      return _formatDate(_selectedReportDate);
+    }
+    final updated = _parseLastUpdated();
+    if (updated != null && !_isToday(updated)) {
+      return _formatDate(updated);
+    }
+    return _formatDate(_selectedReportDate);
+  }
+
+  bool _isShowingStaleToday() {
+    if (!_isToday(_selectedReportDate)) return false;
+    final updated = _parseLastUpdated();
+    return updated != null && !_isToday(updated);
+  }
+
   List<AppRow> _parseReport(String report, Map<String, dynamic> iconsMap) {
-    final rows      = <AppRow>[];
+    final rows = <AppRow>[];
     if (report.isEmpty) return rows;
-    final lines      = report.split('\n');
+    final lines = report.split('\n');
     final durationRe = RegExp(r'(\d+h\s+\d+m|\d+m|\d+s)');
 
     for (final line in lines) {
       if (line.startsWith('─') || line.startsWith('📅') || line.trim().isEmpty) continue;
 
       String parseLine = line;
-      String pkg       = '';
-      final pipeIdx    = line.lastIndexOf('|');
+      String pkg = '';
+
+      final pipeIdx = line.lastIndexOf('|');
       if (pipeIdx != -1) {
-        pkg       = line.substring(pipeIdx + 1).trim();
+        pkg = line.substring(pipeIdx + 1).trim();
         parseLine = line.substring(0, pipeIdx);
       }
 
@@ -141,219 +285,891 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       if (dMatch == null) continue;
 
       final duration = dMatch.group(0)!.trim();
-      final appName  = parseLine.substring(0, dMatch.start).trim();
+      final appName = parseLine.substring(0, dMatch.start).trim();
       if (appName == 'TOTAL' || appName.isEmpty) continue;
+
+      if (pkg.isEmpty) {
+        if (iconsMap.containsKey(appName)) {
+          pkg = appName;
+        } else {
+          final searchStr = appName.toLowerCase().replaceAll(' ', '');
+          for (final key in iconsMap.keys) {
+            if (key.toLowerCase().contains(searchStr) || searchStr.contains(key.toLowerCase())) {
+              pkg = key;
+              break;
+            }
+          }
+        }
+      }
 
       final hMatch = RegExp(r'(\d+)h').firstMatch(duration);
       final mMatch = RegExp(r'(\d+)m').firstMatch(duration);
       final sMatch = RegExp(r'(\d+)s').firstMatch(duration);
-      final h      = int.tryParse(hMatch?.group(1) ?? '0') ?? 0;
-      final m      = int.tryParse(mMatch?.group(1) ?? '0') ?? 0;
-      final s      = int.tryParse(sMatch?.group(1) ?? '0') ?? 0;
-      final durMs  = (h * 3600 + m * 60 + s) * 1000;
+      final h = int.tryParse(hMatch?.group(1) ?? '0') ?? 0;
+      final m = int.tryParse(mMatch?.group(1) ?? '0') ?? 0;
+      final s = int.tryParse(sMatch?.group(1) ?? '0') ?? 0;
+      final durMs = (h * 3600 + m * 60 + s) * 1000;
 
       Uint8List? iconBytes;
       if (pkg.isNotEmpty) {
-        final b64 = iconsMap[pkg] as String? ?? '';
+        final sanitizedPkg = pkg.replaceAll('.', '_');
+        final b64 = (iconsMap[sanitizedPkg] ?? iconsMap[pkg]) as String? ?? '';
         if (b64.isNotEmpty) {
-          try { iconBytes = base64Decode(b64); } catch (_) {}
+          try {
+            iconBytes = base64Decode(b64);
+          } catch (_) {
+            debugPrint('Failed to decode icon for $pkg');
+          }
         }
       }
 
       rows.add(AppRow(
         packageName: pkg,
-        appName:     appName,
-        duration:    duration,
-        durationMs:  durMs,
-        iconBytes:   iconBytes,
+        appName: appName,
+        duration: duration,
+        durationMs: durMs,
+        iconBytes: iconBytes,
       ));
     }
     return rows;
   }
 
-  // ── Firebase ───────────────────────────────────────────────────────────────
+  // ── Firebase: listening for incoming share requests ───────────────────────
 
-  Future<void> _loadSharingWith() async {
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection("shared").doc(widget.userEmail).get();
-      if (doc.exists) {
-        final list = (doc.data()?["sharedWith"] as List<dynamic>? ?? [])
-            .map((e) => e.toString()).toList();
-        if (mounted) setState(() => _sharingWith = list);
+  void _listenIncomingRequests() {
+    _incomingSub?.cancel();
+
+    _incomingSub = FirebaseFirestore.instance
+        .collection("shares")
+        .doc(widget.userEmail)
+        .collection("connections")
+        .snapshots()
+        .listen((snap) async {
+      final requests = <ShareRequestInfo>[];
+
+      for (final doc in snap.docs) {
+        final email = doc.id;
+        final data = doc.data();
+
+        final incomingShareStatus =
+        data["incomingShareStatus"] as String?;
+
+        final incomingRequestStatus =
+        data["incomingRequestStatus"] as String?;
+
+        final name = await _getUserName(email);
+
+        if (incomingShareStatus == "pending") {
+          requests.add(
+            ShareRequestInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.pending,
+              action: RelationshipAction.share,
+            ),
+          );
+        }
+
+        if (incomingRequestStatus == "pending") {
+          requests.add(
+            ShareRequestInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.pending,
+              action: RelationshipAction.request,
+            ),
+          );
+        }
       }
-    } catch (_) {}
+
+      requests.sort(
+            (a, b) => a.name.toLowerCase().compareTo(
+          b.name.toLowerCase(),
+        ),
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _incomingRequests = requests;
+        _incomingLoading = false;
+      });
+
+      await _updateAcceptedLists();
+    }, onError: (error) {
+      debugPrint("Incoming connection listener error: $error");
+
+      if (mounted) {
+        setState(() {
+          _incomingLoading = false;
+        });
+      }
+    });
+  }
+  void _stopViewingPerson() {
+    _reportSub?.cancel();
+    _reportSub = null;
+
+    if (!mounted) return;
+
+    setState(() {
+      _viewingEmail = null;
+      _receivedPersonName = "";
+      _viewingError = "";
+      _receivedRows = [];
+      _receivedIconsMap = {};
+      _cachedPrimaryIcons = {};
+      _receivedLastUpdated = "";
+      _receivedTotalMins = null;
+      _receivedPickups = null;
+      _receivedFocusMinutes = null;
+      _receivedScreenTimeStatus = null;
+      _receivedFocusTimeStatus = null;
+      _receivedSleepImpactStatus = null;
+      _receivedRawReport = "";
+    });
+  }
+
+  void _listenOutgoingRequests() {
+    _outgoingSub?.cancel();
+
+    _outgoingSub = FirebaseFirestore.instance
+        .collection("shares")
+        .doc(widget.userEmail)
+        .collection("connections")
+        .snapshots()
+        .listen((snap) async {
+      final requests = <ShareRequestInfo>[];
+
+      for (final doc in snap.docs) {
+        final email = doc.id;
+        final data = doc.data();
+
+        final shareStatus =
+        data["shareStatus"] as String?;
+
+        final requestStatus =
+        data["requestStatus"] as String?;
+
+        final name = await _getUserName(email);
+
+        // I am sharing my report with them.
+        if (shareStatus == "pending") {
+          requests.add(
+            ShareRequestInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.pending,
+              action: RelationshipAction.share,
+            ),
+          );
+        }
+
+        // I requested their report.
+        if (requestStatus == "pending") {
+          requests.add(
+            ShareRequestInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.pending,
+              action: RelationshipAction.request,
+            ),
+          );
+        }
+      }
+
+      requests.sort(
+            (a, b) => a.name.toLowerCase().compareTo(
+          b.name.toLowerCase(),
+        ),
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _outgoingRequests = requests;
+        _outgoingLoading = false;
+      });
+
+      await _updateAcceptedLists();
+    }, onError: (error) {
+      debugPrint("Outgoing connection listener error: $error");
+
+      if (mounted) {
+        setState(() {
+          _outgoingLoading = false;
+        });
+      }
+    });
+  }
+
+  /// ✅ FIX: Extract status parsing into a helper method
+  ShareStatus _parseShareStatus(String statusStr) {
+    return ShareStatus.values.firstWhere(
+          (s) => s.toString().split('.').last == statusStr,
+      orElse: () => ShareStatus.pending,
+    );
+  }
+
+  /// ✅ FIX: Extract name fetching into a helper method
+  Future<String> _fetchUserName(String email) async {
+    try {
+      final userDoc = await FirebaseFirestore.instance.collection("users").doc(email).get();
+      return (userDoc.data()?["name"] as String?) ?? email;
+    } catch (e) {
+      debugPrint('Error fetching name for $email: $e');
+      return email;
+    }
+  }
+
+  Future<void> _updateAcceptedLists() async {
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .get();
+
+      final viewing = <SharerInfo>[];
+      final sharing = <SharerInfo>[];
+
+      for (final doc in snapshot.docs) {
+        final email = doc.id;
+        final data = doc.data();
+
+        final incomingShareStatus =
+        data["incomingShareStatus"] as String?;
+
+        final shareStatus =
+        data["shareStatus"] as String?;
+
+        final requestStatus =
+        data["requestStatus"] as String?;
+
+        final name = await _getUserName(email);
+
+        // ---------------------------------------------------------
+        // I CAN VIEW THEIR REPORT
+        // ---------------------------------------------------------
+        //
+        // They shared their report with me and I accepted,
+        // OR I requested their report and they accepted.
+        //
+        if (incomingShareStatus == "accepted" ||
+            requestStatus == "accepted") {
+          viewing.add(
+            SharerInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.accepted,
+            ),
+          );
+        }
+
+        // ---------------------------------------------------------
+        // THEY CAN VIEW MY REPORT
+        // ---------------------------------------------------------
+        //
+        // I shared my report with them and they accepted.
+        //
+        if (shareStatus == "accepted") {
+          sharing.add(
+            SharerInfo(
+              email: email,
+              name: name,
+              status: ShareStatus.accepted,
+            ),
+          );
+        }
+      }
+
+      viewing.sort(
+            (a, b) => a.name.toLowerCase().compareTo(
+          b.name.toLowerCase(),
+        ),
+      );
+
+      sharing.sort(
+            (a, b) => a.name.toLowerCase().compareTo(
+          b.name.toLowerCase(),
+        ),
+      );
+
+      if (mounted) {
+        setState(() {
+          _viewingList = viewing;
+          _sharingList = sharing;
+        });
+      }
+    } catch (e) {
+      debugPrint("Error updating accepted lists: $e");
+    }
+  }
+
+  /// ✅ FIX: Improved email validation
+  bool _isValidEmail(String email) {
+    return RegExp(
+      r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$",
+    ).hasMatch(email);
   }
 
   Future<void> _addShareTarget() async {
-    final target = _shareEmailCtrl.text.trim().toLowerCase();
-    setState(() { _shareError = ""; _shareSuccess = ""; });
+    final target = _emailsInput.text.trim().toLowerCase();
 
-    if (target.isEmpty || !RegExp(r'^[\w\.\-]+@[\w\.\-]+\.\w{2,}$').hasMatch(target)) {
-      setState(() => _shareError = "Enter a valid email address");
-      return;
-    }
-    if (target == widget.userEmail) {
-      setState(() => _shareError = "You cannot share with yourself");
-      return;
-    }
-    if (_sharingWith.contains(target)) {
-      setState(() => _shareError = "Already sharing with this person");
-      return;
-    }
-    setState(() => _shareLoading = true);
-    try {
-      final userDoc = await FirebaseFirestore.instance
-          .collection("users").doc(target).get();
-      if (!userDoc.exists || (userDoc.data()?["verified"] as bool? ?? false) == false) {
-        setState(() { _shareError = "No verified account found for this email"; _shareLoading = false; });
-        return;
-      }
-      final newList = [..._sharingWith, target];
-      await FirebaseFirestore.instance
-          .collection("shared").doc(widget.userEmail)
-          .set({"sharedWith": newList}, SetOptions(merge: true));
-      _shareEmailCtrl.clear();
+    setState(() {
+      _addError = "";
+      _addSuccess = "";
+    });
+
+    if (!_shareMyReport && !_requestTheirReport) {
       setState(() {
-        _sharingWith  = newList;
-        _shareSuccess = "Your report is now shared with $target";
-        _shareLoading = false;
+        _addError = "Select at least one option.";
       });
-    } catch (_) {
-      setState(() { _shareError = "Failed to update. Check your connection."; _shareLoading = false; });
-    }
-  }
-
-  Future<void> _removeShareTarget(String target) async {
-    try {
-      final newList = _sharingWith.where((e) => e != target).toList();
-      await FirebaseFirestore.instance
-          .collection("shared").doc(widget.userEmail)
-          .set({"sharedWith": newList});
-      if (mounted) setState(() => _sharingWith = newList);
-    } catch (_) {}
-  }
-
-  Future<void> _startReceiveView() async {
-    final theirEmail    = _receiveEmailCtrl.text.trim().toLowerCase();
-    final theirPassword = _receivePasswordCtrl.text.trim();
-    setState(() => _receiveError = "");
-
-    if (theirEmail.isEmpty || theirPassword.isEmpty) {
-      setState(() => _receiveError = "Please enter their email and password");
       return;
     }
-    setState(() { _receiveConnecting = true; _receivedRows = []; });
+
+    final emailRegex = RegExp(
+      r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$",
+    );
+
+    if (!emailRegex.hasMatch(target)) {
+      setState(() {
+        _addError = "Enter a valid email address.";
+      });
+      return;
+    }
+
+    if (target == widget.userEmail.toLowerCase()) {
+      setState(() {
+        _addError = "You cannot share with yourself.";
+      });
+      return;
+    }
+    // Check whether a relationship already exists.
+    final existingConnection = await FirebaseFirestore.instance
+        .collection("shares")
+        .doc(widget.userEmail)
+        .collection("connections")
+        .doc(target)
+        .get();
+
+    if (existingConnection.exists) {
+      final data = existingConnection.data() ?? {};
+
+      final shareStatus = data["shareStatus"] as String?;
+      final requestStatus = data["requestStatus"] as String?;
+
+      // Prevent duplicate Share request.
+      if (_shareMyReport &&
+          (shareStatus == "pending" || shareStatus == "accepted")) {
+        setState(() {
+          _addError = "You already have a share request with $target.";
+        });
+        return;
+      }
+
+      // Prevent duplicate Report request.
+      if (_requestTheirReport &&
+          (requestStatus == "pending" || requestStatus == "accepted")) {
+        setState(() {
+          _addError =
+          "You already have a report request with $target.";
+        });
+        return;
+      }
+    }
+
+    setState(() {
+      _addLoading = true;
+    });
 
     try {
-      final userDoc = await FirebaseFirestore.instance
-          .collection("users").doc(theirEmail).get();
-      if (!userDoc.exists) {
-        setState(() { _receiveError = "No account found for this email"; _receiveConnecting = false; });
-        return;
-      }
-      final userData = userDoc.data()!;
-      if ((userData["verified"] as bool? ?? false) == false) {
-        setState(() { _receiveError = "This account's email is not verified"; _receiveConnecting = false; });
-        return;
-      }
-      if ((userData["password"] as String? ?? "") != theirPassword) {
-        setState(() { _receiveError = "Incorrect password"; _receiveConnecting = false; });
-        return;
+      final db = FirebaseFirestore.instance;
+
+      final userDoc = await db
+          .collection("users")
+          .doc(target)
+          .get();
+
+      final isRegistered =
+          userDoc.exists &&
+              (userDoc.data()?["verified"] as bool? ?? false);
+
+      final myConnection = db
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(target);
+
+      final theirConnection = db
+          .collection("shares")
+          .doc(target)
+          .collection("connections")
+          .doc(widget.userEmail);
+
+      final batch = db.batch();
+
+      final Map<String, dynamic> myData = {};
+      final Map<String, dynamic> theirData = {};
+
+      // ---------------------------------------------------------
+      // SHARE MY REPORT
+      // ---------------------------------------------------------
+      if (_shareMyReport) {
+        myData["shareStatus"] = "pending";
+        myData["shareCreatedAt"] = FieldValue.serverTimestamp();
+
+        theirData["incomingShareStatus"] = "pending";
+        theirData["incomingShareCreatedAt"] =
+            FieldValue.serverTimestamp();
       }
 
-      final sharedDoc  = await FirebaseFirestore.instance
-          .collection("shared").doc(theirEmail).get();
-      final sharedWith = (sharedDoc.data()?["sharedWith"] as List<dynamic>? ?? [])
-          .map((e) => e.toString()).toList();
+      // ---------------------------------------------------------
+      // REQUEST THEIR REPORT
+      // ---------------------------------------------------------
+      if (_requestTheirReport) {
+        myData["requestStatus"] = "pending";
+        myData["requestCreatedAt"] =
+            FieldValue.serverTimestamp();
 
-      if (!sharedWith.contains(widget.userEmail)) {
-        setState(() { _receiveError = "This person has not shared their report with you yet"; _receiveConnecting = false; });
-        return;
+        theirData["incomingRequestStatus"] = "pending";
+        theirData["incomingRequestCreatedAt"] =
+            FieldValue.serverTimestamp();
       }
 
-      _receivedPersonName = userData["name"] as String? ?? theirEmail;
-      _receiveSub?.cancel();
-      _receiveSub = FirebaseFirestore.instance
-          .collection("reports").doc(theirEmail)
-          .snapshots()
-          .listen((snap) {
-        if (!snap.exists) {
-          if (mounted) {
-            setState(() {
-              _receivedRows              = [];
-              _receivedIconsMap          = {};
-              _receivedRawReport         = "";
-              _receivedTotalMins         = null;
-              _receivedPickups           = null;
-              _receivedFocusMinutes      = null;
-              _receivedScreenTimeStatus  = null;
-              _receivedFocusTimeStatus   = null;
-              _receivedSleepImpactStatus = null;
-              _receiveConnecting         = false;
-              _receiveLiveActive         = true;
-            });
-          }
-          return;
-        }
-        final data  = snap.data()!;
-        final icons = Map<String, dynamic>.from(data["icons"] ?? {});
-        final rawReport = data["report"] as String? ?? "";
+      batch.set(
+        myConnection,
+        myData,
+        SetOptions(merge: true),
+      );
+
+      batch.set(
+        theirConnection,
+        theirData,
+        SetOptions(merge: true),
+      );
+
+      await batch.commit();
+
+      if (!isRegistered && _shareMyReport) {
+        await _sendInviteEmail(target);
+      }
+
+      _emailsInput.clear();
+
+      if (mounted) {
+        setState(() {
+          _addLoading = false;
+          _addSuccess = _shareMyReport && _requestTheirReport
+              ? "Share and report request sent to $target"
+              : _shareMyReport
+              ? "Report sharing request sent to $target"
+              : "Report request sent to $target";
+
+          _shareMyReport = true;
+          _requestTheirReport = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _addLoading = false;
+          _addError = "Failed to send request. Please try again.";
+        });
+      }
+    }
+  }
+
+  Future<void> _sendInviteEmail(String targetEmail) async {
+    try {
+      await EmailService.sendShareInviteEmail(
+        toEmail: targetEmail,
+        sharerName: widget.userName,
+        sharerEmail: widget.userEmail,
+      );
+    } catch (e) {
+      debugPrint('Error sending invite email: $e');
+    }
+  }
+
+  Future<void> _respondToRequest(
+      String fromEmail,
+      bool accept, {
+        required RelationshipAction action,
+      }) async {
+    try {
+      final db = FirebaseFirestore.instance;
+
+      final status = accept ? "accepted" : "rejected";
+
+      final myRef = db
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(fromEmail);
+
+      final otherRef = db
+          .collection("shares")
+          .doc(fromEmail)
+          .collection("connections")
+          .doc(widget.userEmail);
+
+      final batch = db.batch();
+
+      if (action == RelationshipAction.share) {
+        // They are sharing THEIR report with me.
+        batch.set(
+          myRef,
+          {
+            "incomingShareStatus": status,
+            "incomingShareRespondedAt":
+            FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+
+        batch.set(
+          otherRef,
+          {
+            "shareStatus": status,
+            "shareRespondedAt":
+            FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+      } else {
+        // They are requesting MY report.
+        batch.set(
+          myRef,
+          {
+            "incomingRequestStatus": status,
+            "incomingRequestRespondedAt":
+            FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+
+        batch.set(
+          otherRef,
+          {
+            "requestStatus": status,
+            "requestRespondedAt":
+            FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+      }
+
+      await batch.commit();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              accept ? "Request accepted" : "Request declined",
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Unable to update request."),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _stopViewingShare(String theirEmail) async {
+    try {
+      final db = FirebaseFirestore.instance;
+
+      final myRef = db
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(theirEmail);
+
+      final theirRef = db
+          .collection("shares")
+          .doc(theirEmail)
+          .collection("connections")
+          .doc(widget.userEmail);
+
+      final batch = db.batch();
+
+      batch.set(
+        myRef,
+        {
+          "incomingShareStatus": "removed",
+          "incomingShareRemovedAt":
+          FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      batch.set(
+        theirRef,
+        {
+          "shareStatus": "removed",
+          "shareRemovedAt":
+          FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      await batch.commit();
+
+      if (_viewingEmail == theirEmail) {
+        _stopViewingPerson();
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Stopped viewing their report."),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Unable to stop viewing report."),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _stopSharingWith(String theirEmail) async {
+    try {
+      final db = FirebaseFirestore.instance;
+
+      final myRef = db
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(theirEmail);
+
+      final theirRef = db
+          .collection("shares")
+          .doc(theirEmail)
+          .collection("connections")
+          .doc(widget.userEmail);
+
+      final batch = db.batch();
+
+      batch.set(
+        myRef,
+        {
+          "shareStatus": "removed",
+          "shareRemovedAt":
+          FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      batch.set(
+        theirRef,
+        {
+          "incomingShareStatus": "removed",
+          "incomingShareRemovedAt":
+          FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      await batch.commit();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Stopped sharing your report."),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Unable to stop sharing."),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _startViewingPerson(
+      String email,
+      String name,
+      ) async {
+    setState(() {
+      _viewingEmail = email;
+      _receivedPersonName = name;
+      _viewingError = "";
+      _selectedReportDate = DateTime.now();
+      _clearReportData();
+    });
+
+    try {
+      final connectionDoc = await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(email)
+          .get();
+
+      if (!connectionDoc.exists) {
         if (mounted) {
           setState(() {
-            _receivedIconsMap          = icons;
-            _receivedRows              = _parseReport(rawReport, icons);
-            _receivedRawReport         = rawReport;
-            _receivedLastUpdated       = data["updatedAt"] ?? "";
-            _receivedTotalMins         = (data["totalMins"] as num?)?.toInt();
-            _receivedPickups           = (data["pickups"] as num?)?.toInt();
-            _receivedFocusMinutes      = (data["focusMinutes"] as num?)?.toInt();
-            _receivedScreenTimeStatus  = data["screenTimeStatus"] as String?;
-            _receivedFocusTimeStatus   = data["focusTimeStatus"] as String?;
-            _receivedSleepImpactStatus = data["sleepImpactStatus"] as String?;
-            _receiveConnecting         = false;
-            _receiveLiveActive         = true;
+            _viewingError =
+            "You don't have permission to view this report.";
           });
         }
-      }, onError: (e) {
-        if (mounted) setState(() { _receiveError = "Stream error: $e"; _receiveConnecting = false; _receiveLiveActive = false; });
-      });
-    } catch (_) {
-      setState(() { _receiveError = "Verification failed. Check your connection."; _receiveConnecting = false; });
+        return;
+      }
+
+      final data = connectionDoc.data()!;
+
+      final incomingShareStatus =
+      data["incomingShareStatus"] as String?;
+
+      final requestStatus =
+      data["requestStatus"] as String?;
+
+      // We can view their report only when:
+      //
+      // 1. They shared their report with us and accepted.
+      //
+      // OR
+      //
+      // 2. We requested their report and they accepted.
+      //
+      final canView =
+          incomingShareStatus == "accepted" ||
+              requestStatus == "accepted";
+
+      if (!canView) {
+        if (mounted) {
+          setState(() {
+            _viewingError =
+            "Waiting for permission to view this report.";
+          });
+        }
+        return;
+      }
+
+      final rootReportDoc = await FirebaseFirestore.instance
+          .collection("reports")
+          .doc(email)
+          .get();
+
+      if (rootReportDoc.exists) {
+        _cachedPrimaryIcons =
+        Map<String, dynamic>.from(
+          rootReportDoc.data()?["icons"] ?? {},
+        );
+      }
+
+      _setupDateListener(
+        email,
+        _selectedReportDate,
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _viewingError =
+          "Unable to verify report access.";
+        });
+      }
     }
   }
 
-  void _stopReceiveView() {
-    _receiveSub?.cancel();
-    setState(() {
-      _receiveLiveActive         = false;
-      _receivedRows              = [];
-      _receivedIconsMap          = {};
-      _receivedRawReport         = "";
-      _receivedLastUpdated       = "";
-      _receivedTotalMins         = null;
-      _receivedPickups           = null;
-      _receivedFocusMinutes      = null;
-      _receivedScreenTimeStatus  = null;
-      _receivedFocusTimeStatus   = null;
-      _receivedSleepImpactStatus = null;
-      _receiveError              = "";
+  void _setupDateListener(String theirEmail, DateTime date) {
+    _reportSub?.cancel();
+
+    final dateStr = "${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
+
+    final docRef = _isToday(date)
+        ? FirebaseFirestore.instance.collection("reports").doc(theirEmail)
+        : FirebaseFirestore.instance.collection("reports").doc(theirEmail).collection("days").doc(dateStr);
+
+    _reportSub = docRef.snapshots().listen((snap) {
+      if (!snap.exists && !_isToday(date)) {
+        _clearReportData();
+        if (mounted) setState(() => _receivedRawReport = "No report available for this date");
+      } else {
+        _updateReportData(snap);
+      }
+    }, onError: (e) {
+      debugPrint('Error in report stream: $e');
+      if (mounted) {
+        setState(() {
+          _viewingError = "Failed to load report";
+        });
+      }
     });
+  }
+
+  void _clearReportData() {
+    _receivedRows = [];
+    _receivedIconsMap = {};
+    _receivedRawReport = "";
+    _receivedTotalMins = null;
+    _receivedPickups = null;
+    _receivedFocusMinutes = null;
+    _receivedScreenTimeStatus = null;
+    _receivedFocusTimeStatus = null;
+    _receivedSleepImpactStatus = null;
+  }
+
+  void _updateReportFromData(Map<String, dynamic> data) {
+    Map<String, dynamic> icons = Map<String, dynamic>.from(data["icons"] ?? {});
+    if (icons.isEmpty) {
+      icons = _cachedPrimaryIcons;
+    }
+
+    final rawReport = data["report"] as String? ?? "";
+    if (mounted) {
+      setState(() {
+        _receivedIconsMap = icons;
+        _receivedRows = _parseReport(rawReport, icons);
+        _receivedRawReport = rawReport;
+        _receivedLastUpdated = data["updatedAt"] ?? "";
+        _receivedTotalMins = (data["totalMins"] as num?)?.toInt();
+        _receivedPickups = (data["pickups"] as num?)?.toInt();
+        _receivedFocusMinutes = (data["focusMinutes"] as num?)?.toInt();
+        _receivedScreenTimeStatus = data["screenTimeStatus"] as String?;
+        _receivedFocusTimeStatus = data["focusTimeStatus"] as String?;
+        _receivedSleepImpactStatus = data["sleepImpactStatus"] as String?;
+      });
+    }
+  }
+
+  void _updateReportData(DocumentSnapshot<Map<String, dynamic>> snap) {
+    if (!snap.exists) {
+      if (mounted) setState(_clearReportData);
+      return;
+    }
+    _updateReportFromData(snap.data()!);
   }
 
   // ── UI helpers ─────────────────────────────────────────────────────────────
 
   InputDecoration _dec(String label, IconData icon, {Widget? suffix}) =>
       InputDecoration(
-        labelText:   label,
-        labelStyle:  const TextStyle(color: Colors.black54),
-        prefixIcon:  Icon(icon, color: Colors.deepPurple, size: 20),
-        suffixIcon:  suffix,
-        filled:      true,
-        fillColor:   const Color(0xFFFFFFFF),
+        labelText: label,
+        labelStyle: const TextStyle(color: _textSecondary),
+        prefixIcon: Icon(icon, color: _accentCyan, size: 20),
+        suffixIcon: suffix,
+        filled: true,
+        fillColor: _cardBg,
         contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: Color(0xFF000000))),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: Color(0xFF916DEF), width: 1.5)),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: _cardBorder)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: _accentCyan, width: 1.5)),
       );
 
   Widget _appRowTile(AppRow row) {
@@ -363,18 +1179,18 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
           child: Image.memory(row.iconBytes!, width: 36, height: 36, fit: BoxFit.cover));
     } else {
       icon = Container(width: 36, height: 36,
-          decoration: BoxDecoration(color: const Color(0xFF2A2A2A), borderRadius: BorderRadius.circular(8)),
-          child: const Icon(Icons.android_rounded, color: Colors.grey, size: 20));
+          decoration: BoxDecoration(color: _cardBorder, borderRadius: BorderRadius.circular(8)),
+          child: const Icon(Icons.android_rounded, color: _textSecondary, size: 20));
     }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(children: [
         icon, const SizedBox(width: 12),
-        Expanded(child: Text(row.appName, style: const TextStyle(color: Color(0xFF1B1A1A), fontSize: 13, fontWeight: FontWeight.w500), overflow: TextOverflow.ellipsis)),
+        Expanded(child: Text(row.appName, style: const TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w500), overflow: TextOverflow.ellipsis)),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(color: const Color(0xFF48249A).withOpacity(0.08), borderRadius: BorderRadius.circular(20)),
-          child: Text(row.duration, style: const TextStyle(color: Color(0xFF48249A), fontSize: 12, fontWeight: FontWeight.w600)),
+          decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(20)),
+          child: Text(row.duration, style: const TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w600)),
         ),
       ]),
     );
@@ -391,7 +1207,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     bool othersExpanded = false,
     VoidCallback? onToggleOthers,
   }) {
-    final mainRows   = rows.where((r) => r.durationMs >= 60000).toList();
+    final mainRows = rows.where((r) => r.durationMs >= 60000).toList();
     final othersRows = rows.where((r) => r.durationMs > 0 && r.durationMs < 60000).toList();
     String total = "";
     for (final line in rawReport.split('\n')) {
@@ -406,51 +1222,51 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFFF9F7FF),
+        color: _cardBg,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF916DEF)),
+        border: Border.all(color: _cardBorder),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          const Icon(Icons.bar_chart_rounded, color: Color(0xFF4CAF50), size: 18),
+          const Icon(Icons.bar_chart_rounded, color: _accentCyan, size: 18),
           const SizedBox(width: 8),
-          Expanded(child: Text(title, style: const TextStyle(color: Colors.black, fontSize: 15, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
+          Expanded(child: Text(title, style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
           if (lastUpdated.isNotEmpty)
             Text(lastUpdated.length > 19 ? lastUpdated.substring(0, 19) : lastUpdated,
-                style: const TextStyle(color: Colors.black, fontSize: 10)),
+                style: const TextStyle(color: _textSecondary, fontSize: 10)),
         ]),
-        const Divider(color: Color(0xFFDDDDDD), height: 20),
+        const Divider(color: _cardBorder, height: 20),
         if (isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 16),
             child: Center(child: Column(children: [
-              Container(width: 56, height: 56, decoration: const BoxDecoration(color: Color(0xFFEDE9FB), shape: BoxShape.circle),
-                  child: const Icon(Icons.smartphone_rounded, color: Color(0xFF48249A), size: 28)),
+              Container(width: 56, height: 56, decoration: BoxDecoration(color: _accentPurple.withOpacity(0.1), shape: BoxShape.circle),
+                  child: const Icon(Icons.smartphone_rounded, color: _accentPurple, size: 28)),
               const SizedBox(height: 12),
-              const Text("No usage recorded this day", style: TextStyle(color: Colors.black, fontSize: 14, fontWeight: FontWeight.w600)),
+              const Text("No usage recorded this day", style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               const Padding(padding: EdgeInsets.symmetric(horizontal: 16),
                   child: Text("The device was either not used or the tracker was not running on this day.",
-                      textAlign: TextAlign.center, style: TextStyle(color: Colors.grey, fontSize: 12, height: 1.5))),
+                      textAlign: TextAlign.center, style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.5))),
             ])),
           )
         else if (mainRows.isEmpty && othersRows.isEmpty && rawReport.isNotEmpty)
           Padding(padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(rawReport, style: const TextStyle(color: Color(0xFF1B1A1A), fontSize: 13, height: 1.6, fontFamily: "monospace")))
+              child: Text(rawReport, style: const TextStyle(color: _textPrimary, fontSize: 13, height: 1.6, fontFamily: "monospace")))
         else ...[
             if (mainRows.isEmpty)
               const Padding(padding: EdgeInsets.symmetric(vertical: 6),
-                  child: Text("No apps used for 1+ minute yet today.", style: TextStyle(color: Colors.grey, fontSize: 12)))
+                  child: Text("No apps used for 1+ minute yet today.", style: TextStyle(color: _textSecondary, fontSize: 12)))
             else
               ...mainRows.map(_appRowTile),
             if (total.isNotEmpty) ...[
-              const Divider(color: Color(0xFFDDDDDD), height: 20),
+              const Divider(color: _cardBorder, height: 20),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text("Total screen time", style: TextStyle(color: Colors.black, fontSize: 13, fontWeight: FontWeight.w600)),
+                const Text("Total screen time", style: TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w600)),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(color: const Color(0xFF4CAF50).withOpacity(0.12), borderRadius: BorderRadius.circular(20)),
-                  child: Text(total, style: const TextStyle(color: Color(0xFF2E7D32), fontSize: 13, fontWeight: FontWeight.w700)),
+                  decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(20)),
+                  child: Text(total, style: const TextStyle(color: _accentCyan, fontSize: 13, fontWeight: FontWeight.w700)),
                 ),
               ]),
             ],
@@ -461,16 +1277,16 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 behavior: HitTestBehavior.opaque,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(color: const Color(0xFFEDE9FB), borderRadius: BorderRadius.circular(12)),
+                  decoration: BoxDecoration(color: _accentPurple.withOpacity(0.1), borderRadius: BorderRadius.circular(12)),
                   child: Row(children: [
                     Container(width: 28, height: 28,
-                        decoration: BoxDecoration(color: const Color(0xFF48249A).withOpacity(0.12), borderRadius: BorderRadius.circular(8)),
-                        child: const Icon(Icons.apps_rounded, color: Color(0xFF48249A), size: 16)),
+                        decoration: BoxDecoration(color: _accentPurple.withOpacity(0.2), borderRadius: BorderRadius.circular(8)),
+                        child: const Icon(Icons.apps_rounded, color: _accentPurple, size: 16)),
                     const SizedBox(width: 10),
                     Expanded(child: Text("Others (${othersRows.length} app${othersRows.length > 1 ? 's' : ''} · < 1 min each)",
-                        style: const TextStyle(color: Color(0xFF48249A), fontSize: 12, fontWeight: FontWeight.w600))),
+                        style: const TextStyle(color: _accentPurple, fontSize: 12, fontWeight: FontWeight.w600))),
                     Icon(othersExpanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
-                        color: const Color(0xFF48249A), size: 20),
+                        color: _accentPurple, size: 20),
                   ]),
                 ),
               ),
@@ -478,13 +1294,13 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 const SizedBox(height: 6),
                 Container(
                   constraints: const BoxConstraints(maxHeight: 260),
-                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: const Color(0xFFDDD8F0))),
+                  decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
                   child: ClipRRect(borderRadius: BorderRadius.circular(12),
                       child: ListView.separated(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                         shrinkWrap: true,
                         itemCount: othersRows.length,
-                        separatorBuilder: (_, __) => const Divider(color: Color(0xFFF0EEF9), height: 1),
+                        separatorBuilder: (_, __) => Divider(color: _cardBorder, height: 1),
                         itemBuilder: (_, i) => _appRowTile(othersRows[i]),
                       )),
                 ),
@@ -500,19 +1316,19 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
   Color _chipIconColor(StatusLevel level) {
     switch (level) {
-      case StatusLevel.good:     return const Color(0xFF4CAF50);
-      case StatusLevel.moderate: return const Color(0xFFFFA726);
-      case StatusLevel.bad:      return const Color(0xFFE53935);
-      case StatusLevel.neutral:  return Colors.grey;
+      case StatusLevel.good: return _accentCyan;
+      case StatusLevel.moderate: return Colors.orange;
+      case StatusLevel.bad: return Colors.red;
+      case StatusLevel.neutral: return _textSecondary;
     }
   }
 
   Color _chipIconBg(StatusLevel level) {
     switch (level) {
-      case StatusLevel.good:     return const Color(0xFFE8F5E9);
-      case StatusLevel.moderate: return const Color(0xFFFFF3E0);
-      case StatusLevel.bad:      return const Color(0xFFFFEBEE);
-      case StatusLevel.neutral:  return const Color(0xFFF5F5F5);
+      case StatusLevel.good: return _accentCyan.withOpacity(0.15);
+      case StatusLevel.moderate: return Colors.orange.withOpacity(0.15);
+      case StatusLevel.bad: return Colors.red.withOpacity(0.15);
+      case StatusLevel.neutral: return _textSecondary.withOpacity(0.1);
     }
   }
 
@@ -522,13 +1338,13 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     String? sleepImpactStatus,
   }) {
     final stLevel = _levelFor(screenTimeStatus, {"Within Limit": StatusLevel.good, "Over Limit": StatusLevel.moderate, "Way Over": StatusLevel.bad});
-    final ftLevel = _levelFor(focusTimeStatus,  {"Excellent": StatusLevel.good, "Good": StatusLevel.good, "Low": StatusLevel.moderate, "None": StatusLevel.bad});
+    final ftLevel = _levelFor(focusTimeStatus, {"Excellent": StatusLevel.good, "Good": StatusLevel.good, "Low": StatusLevel.moderate, "None": StatusLevel.bad});
     final siLevel = _levelFor(sleepImpactStatus, {"Low": StatusLevel.good, "Moderate": StatusLevel.moderate, "High": StatusLevel.bad});
 
     final chips = [
-      ChipData(icon: Icons.shield_outlined,        iconColor: _chipIconColor(stLevel), iconBg: _chipIconBg(stLevel), label: "Screen Time", statusText: screenTimeStatus ?? "—", level: stLevel),
-      ChipData(icon: Icons.track_changes_rounded,  iconColor: _chipIconColor(ftLevel), iconBg: _chipIconBg(ftLevel), label: "Focus Time",  statusText: focusTimeStatus  ?? "—", level: ftLevel),
-      ChipData(icon: Icons.bedtime_outlined,       iconColor: _chipIconColor(siLevel), iconBg: _chipIconBg(siLevel), label: "Sleep Impact", statusText: sleepImpactStatus ?? "—", level: siLevel),
+      ChipData(icon: Icons.shield_outlined, iconColor: _chipIconColor(stLevel), iconBg: _chipIconBg(stLevel), label: "Screen Time", statusText: screenTimeStatus ?? "—", level: stLevel),
+      ChipData(icon: Icons.track_changes_rounded, iconColor: _chipIconColor(ftLevel), iconBg: _chipIconBg(ftLevel), label: "Focus Time", statusText: focusTimeStatus ?? "—", level: ftLevel),
+      ChipData(icon: Icons.bedtime_outlined, iconColor: _chipIconColor(siLevel), iconBg: _chipIconBg(siLevel), label: "Sleep Impact", statusText: sleepImpactStatus ?? "—", level: siLevel),
     ];
 
     return Row(
@@ -537,15 +1353,15 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
           padding: EdgeInsets.only(right: entry.key < chips.length - 1 ? 6.0 : 0),
           child: Container(
             padding: const EdgeInsets.all(13),
-            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: const Color(0xFFEEEEEE)),
-                boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 10, offset: const Offset(0, 3))]),
+            decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: _cardBorder),
+                boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: const Offset(0, 3))]),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
               Container(width: 36, height: 36,
                   decoration: BoxDecoration(color: entry.value.iconBg, borderRadius: BorderRadius.circular(10)),
                   child: Icon(entry.value.icon, color: entry.value.iconColor, size: 20)),
               const SizedBox(height: 10),
-              Text(entry.value.label, style: const TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
+              Text(entry.value.label, style: const TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
               const SizedBox(height: 4),
               Text(entry.value.statusText, style: TextStyle(color: _chipIconColor(entry.value.level), fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
             ]),
@@ -557,9 +1373,9 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
   Widget _buildReceivedStatsRow() {
     final items = [
-      (icon: Icons.smartphone_rounded,    color: const Color(0xFF6C5CE7), bg: const Color(0xFFEDE9FB), label: "Screen Time", value: _receivedTotalMins    == null ? "—" : _fmtMins(_receivedTotalMins!)),
-      (icon: Icons.track_changes_rounded, color: const Color(0xFF00B894), bg: const Color(0xFFDFFAF4), label: "Focus Time",  value: _receivedFocusMinutes == null ? "—" : _fmtMins(_receivedFocusMinutes!)),
-      (icon: Icons.phone_iphone_rounded,  color: const Color(0xFFE17055), bg: const Color(0xFFFEEDE9), label: "Pickups",     value: _receivedPickups      == null ? "—" : "${_receivedPickups!} Times"),
+      (icon: Icons.smartphone_rounded, color: _accentCyan, bg: _accentCyan.withOpacity(0.15), label: "Screen Time", value: _receivedTotalMins == null ? "—" : _fmtMins(_receivedTotalMins!)),
+      (icon: Icons.track_changes_rounded, color: Colors.greenAccent, bg: Colors.greenAccent.withOpacity(0.15), label: "Focus Time", value: _receivedFocusMinutes == null ? "—" : _fmtMins(_receivedFocusMinutes!)),
+      (icon: Icons.bedtime_outlined, color: Colors.orangeAccent, bg: Colors.orangeAccent.withOpacity(0.15), label: "Pickups", value: _receivedPickups == null ? "—" : "${_receivedPickups!} Times"),
     ];
 
     return LayoutBuilder(builder: (context, constraints) {
@@ -572,16 +1388,16 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
             child: SizedBox(width: cardWidth,
               child: Container(
                 padding: const EdgeInsets.all(13),
-                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: const Color(0xFFEEEEEE)),
-                    boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 10, offset: const Offset(0, 3))]),
+                decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: _cardBorder),
+                    boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: const Offset(0, 3))]),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
                   Container(width: 36, height: 36, decoration: BoxDecoration(color: item.bg, borderRadius: BorderRadius.circular(10)),
                       child: Icon(item.icon, color: item.color, size: 20)),
                   const SizedBox(height: 10),
-                  Text(item.label, style: const TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(item.label, style: const TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
                   const SizedBox(height: 4),
-                  Text(item.value, style: const TextStyle(color: Color(0xFF1A1A2E), fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(item.value, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
                 ]),
               ),
             ),
@@ -591,189 +1407,512 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     });
   }
 
+  Widget _buildDateSelector() {
+    final isToday = _isToday(_selectedReportDate);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      decoration: BoxDecoration(
+        color: _bgLighter,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _cardBorder),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Container(
+            decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(10)),
+            child: IconButton(
+              icon: const Icon(Icons.chevron_left_rounded, color: _accentCyan, size: 24),
+              tooltip: "Previous Day",
+              onPressed: () {
+                final newDate = _selectedReportDate.subtract(const Duration(days: 1));
+                setState(() => _selectedReportDate = newDate);
+                if (_viewingEmail != null) _setupDateListener(_viewingEmail!, newDate);
+              },
+            ),
+          ),
+          Expanded(
+            child: GestureDetector(
+              onTap: () async {
+                final picked = await showDatePicker(
+                  context: context,
+                  initialDate: _selectedReportDate,
+                  firstDate: DateTime.now().subtract(const Duration(days: 30)),
+                  lastDate: DateTime.now(),
+                  builder: (context, child) {
+                    return Theme(
+                      data: Theme.of(context).copyWith(
+                        dialogBackgroundColor: _bgLighter,
+                        colorScheme: ColorScheme.dark(
+                          primary: _accentCyan,
+                          surface: _bgLighter,
+                          onPrimary: _bgDarkest,
+                          onSurface: _textPrimary,
+                        ),
+                      ),
+                      child: child!,
+                    );
+                  },
+                );
+                if (picked != null && picked != _selectedReportDate) {
+                  setState(() => _selectedReportDate = picked);
+                  if (_viewingEmail != null) _setupDateListener(_viewingEmail!, picked);
+                }
+              },
+              behavior: HitTestBehavior.opaque,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text("REPORT DATE",
+                      style: TextStyle(color: _textSecondary, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.calendar_today_rounded, color: _accentCyan, size: 14),
+                      const SizedBox(width: 8),
+                      Text(_formatDate(_selectedReportDate),
+                          style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
+                      const SizedBox(width: 4),
+                      const Icon(Icons.arrow_drop_down_rounded, color: _textSecondary, size: 20),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Container(
+            decoration: BoxDecoration(
+              color: isToday ? Colors.transparent : _cardBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: IconButton(
+              icon: Icon(Icons.chevron_right_rounded,
+                  color: isToday ? _textSecondary.withOpacity(0.3) : _accentCyan, size: 24),
+              tooltip: "Next Day",
+              onPressed: isToday ? null : () {
+                final newDate = _selectedReportDate.add(const Duration(days: 1));
+                setState(() => _selectedReportDate = newDate);
+                if (_viewingEmail != null) _setupDateListener(_viewingEmail!, newDate);
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _sectionCard({
     required IconData icon,
     required String title,
     required String subtitle,
-    required bool expanded,
-    required VoidCallback onToggle,
     required Widget child,
   }) {
     return Container(
-      decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(16), border: Border.all(color: const Color(0xFF916DEF))),
+      decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16), border: Border.all(color: _cardBorder)),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        GestureDetector(
-          onTap: onToggle,
-          behavior: HitTestBehavior.opaque,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(children: [
-              Container(width: 40, height: 40,
-                  decoration: BoxDecoration(color: const Color(0xFF4CAF50).withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
-                  child: Icon(icon, color: const Color(0xFF4CAF50), size: 20)),
-              const SizedBox(width: 12),
-              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(title, style: const TextStyle(color: Colors.black, fontSize: 14, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 2),
-                Text(subtitle, style: const TextStyle(color: Colors.black54, fontSize: 11)),
-              ])),
-              Icon(expanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded, color: Colors.grey),
-            ]),
-          ),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(children: [
+            Container(width: 40, height: 40,
+                decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(10)),
+                child: Icon(icon, color: _accentCyan, size: 20)),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 2),
+              Text(subtitle, style: const TextStyle(color: _textSecondary, fontSize: 11)),
+            ])),
+          ]),
         ),
-        if (expanded)
-          Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16), child: child),
+        Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16), child: child),
       ]),
     );
   }
 
-  // ── Build ──────────────────────────────────────────────────────────────────
+  Widget _sharerAvatar(String name) {
+    final initial = name.trim().isNotEmpty ? name.trim()[0].toUpperCase() : "?";
+    return Container(
+      width: 40, height: 40,
+      decoration: BoxDecoration(color: _accentPurple.withOpacity(0.18), shape: BoxShape.circle),
+      alignment: Alignment.center,
+      child: Text(initial, style: const TextStyle(color: _accentPurple, fontSize: 16, fontWeight: FontWeight.w700)),
+    );
+  }
+
+  Widget _buildAcceptedSharesList(List<SharerInfo> list, String emptyTitle, String emptySubtitle, {bool isViewing = false}) {
+    if (list.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Center(child: Column(children: [
+          Container(width: 56, height: 56,
+              decoration: BoxDecoration(color: _accentCyan.withOpacity(0.1), shape: BoxShape.circle),
+              child: const Icon(Icons.mail_outline_rounded, color: _accentCyan, size: 28)),
+          const SizedBox(height: 12),
+          Text(emptyTitle, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(emptySubtitle, textAlign: TextAlign.center, style: const TextStyle(color: _textSecondary, fontSize: 12, height: 1.5))),
+        ])),
+      );
+    }
+    return Column(
+      children: list.map((s) => Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
+        child: Row(children: [
+          _sharerAvatar(s.name),
+          const SizedBox(width: 12),
+          Expanded(
+            child: GestureDetector(
+              onTap: isViewing ? () => _startViewingPerson(s.email, s.name) : null,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(s.name, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 2),
+                Text(
+                    isViewing ? s.email : "They can view your summary",
+                    style: const TextStyle(color: _textSecondary, fontSize: 11),
+                    overflow: TextOverflow.ellipsis
+                ),
+              ]),
+            ),
+          ),
+          GestureDetector(
+            onTap: () => isViewing ? _stopViewingShare(s.email) : _stopSharingWith(s.email),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.red.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.red.withOpacity(0.3)),
+                ),
+                child: const Text(
+                  "Stop",
+                  style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          ),
+        ]),
+      )).toList(),
+    );
+  }
+
+  Widget _buildPendingRequestsList() {
+    final pendingIncoming = _incomingRequests.where((r) => r.status == ShareStatus.pending).toList();
+    final pendingOutgoing = _outgoingRequests.where((r) => r.status == ShareStatus.pending).toList();
+
+    if (pendingIncoming.isEmpty && pendingOutgoing.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Text("No pending requests", style: TextStyle(color: _textSecondary, fontSize: 12)),
+      );
+    }
+
+    final children = <Widget>[];
+
+    for (final req in pendingIncoming) {
+      final subtitle = req.action == RelationshipAction.share
+          ? "${req.name} wants to share their report with you"
+          : "${req.name} wants to view your report";
+
+      children.add(
+        _buildPendingRequestTile(
+          req,
+          true,
+          subtitle,
+        ),
+      );
+    }
+
+    for (final req in pendingOutgoing) {
+      final subtitle = req.action == RelationshipAction.share
+          ? "Waiting for ${req.name} to accept your share"
+          : "Waiting for ${req.name} to share their report";
+
+      children.add(
+        _buildPendingRequestTile(
+          req,
+          false,
+          subtitle,
+        ),
+      );
+    }
+
+    return Column(children: children);
+  }
+
+  Widget _buildPendingRequestTile(ShareRequestInfo req, bool isIncoming, String subtitle) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
+      child: Row(children: [
+        _sharerAvatar(req.name),
+        const SizedBox(width: 12),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(req.name, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+          const SizedBox(height: 2),
+          Text(subtitle, style: const TextStyle(color: _accentCyan, fontSize: 11), overflow: TextOverflow.ellipsis),
+        ])),
+
+        if (isIncoming)
+          Row(children: [
+            GestureDetector(
+              onTap: () => _respondToRequest(
+                req.email,
+                false,
+                action: req.action,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(color: Colors.red.withOpacity(0.15), borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.red.withOpacity(0.3))),
+                  child: const Text("Decline", style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            ),
+            GestureDetector(
+              onTap: () => _respondToRequest(
+                req.email,
+                true,
+                action: req.action,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(8), border: Border.all(color: _accentCyan.withOpacity(0.3))),
+                  child: const Text("Accept", style: TextStyle(color: _accentCyan, fontSize: 11, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            ),
+          ])
+        else
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.orange.withOpacity(0.15),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.orange.withOpacity(0.3)),
+            ),
+            child: const Text(
+              "Pending",
+              style: TextStyle(color: Colors.orange, fontSize: 11, fontWeight: FontWeight.w600),
+            ),
+          ),
+      ]),
+    );
+  }
+
+  Widget _buildViewingPanel() {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        IconButton(
+          onPressed: _stopViewingPerson,
+          icon: const Icon(Icons.arrow_back_rounded, color: _accentCyan),
+          tooltip: "Back to list",
+        ),
+        Expanded(
+          child: Text(_receivedPersonName, style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
+        ),
+      ]),
+      const SizedBox(height: 8),
+      if (_viewingError.isNotEmpty)
+        Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_viewingError, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+      _buildDateSelector(),
+      const SizedBox(height: 16),
+      if (_receivedRows.isEmpty && _receivedRawReport.isEmpty)
+        const Center(child: Padding(padding: EdgeInsets.symmetric(vertical: 16),
+            child: Column(children: [
+              CircularProgressIndicator(color: _accentCyan, strokeWidth: 2),
+              SizedBox(height: 12),
+              Text("Waiting for their next report upload…", style: TextStyle(color: _textSecondary, fontSize: 13)),
+            ])))
+      else ...[
+        Text("$_receivedPersonName's Overview",
+            style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 10),
+        _buildReceivedStatsRow(),
+        const SizedBox(height: 16),
+        if (_isShowingStaleToday())
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.orangeAccent.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.orangeAccent.withOpacity(0.3)),
+              ),
+              child: Row(children: [
+                const Icon(Icons.info_outline_rounded, color: Colors.orangeAccent, size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    "No new data since ${_reportDateLabel()} — showing their last report",
+                    style: const TextStyle(color: Colors.orangeAccent, fontSize: 12, height: 1.4),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        _reportCard(
+          title: "$_receivedPersonName — ${_reportDateLabel()}",
+          lastUpdated: _receivedLastUpdated,
+          rows: _receivedRows,
+          rawReport: _receivedRawReport,
+          othersExpanded: _receivedOthersExpanded,
+          onToggleOthers: () => setState(() => _receivedOthersExpanded = !_receivedOthersExpanded),
+        ),
+        const SizedBox(height: 14),
+        _buildStatusChips(screenTimeStatus: _receivedScreenTimeStatus, focusTimeStatus: _receivedFocusTimeStatus, sleepImpactStatus: _receivedSleepImpactStatus),
+        const SizedBox(height: 8),
+      ],
+    ]);
+  }
 
   @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.all(16),
+          sliver: SliverList(
+            delegate: SliverChildListDelegate([
 
-        // ── SHARE ────────────────────────────────────────────────────────────
-        _sectionCard(
-          icon: Icons.share_rounded,
-          title: "Share My Report",
-          subtitle: "Let a loved one view your usage report",
-          expanded: _shareExpanded,
-          onToggle: () => setState(() { _shareExpanded = !_shareExpanded; _shareError = ""; _shareSuccess = ""; }),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            const SizedBox(height: 16),
-            if (_sharingWith.isNotEmpty) ...[
-              const Text("Currently sharing with:", style: TextStyle(color: Colors.grey, fontSize: 12)),
-              const SizedBox(height: 8),
-              ..._sharingWith.map((email) => Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                decoration: BoxDecoration(color: const Color(0xFFF3EFFF), borderRadius: BorderRadius.circular(10), border: Border.all(color: const Color(0xFF000000).withOpacity(0.3))),
-                child: Row(children: [
-                  const Icon(Icons.check_circle_outline_rounded, color: Color(0xFF4CAF50), size: 16),
-                  const SizedBox(width: 10),
-                  Expanded(child: Text(email, style: const TextStyle(color: Colors.black, fontSize: 13), overflow: TextOverflow.ellipsis)),
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => _removeShareTarget(email),
-                    child: const Padding(padding: EdgeInsets.all(6), child: Icon(Icons.close_rounded, color: Colors.grey, size: 18)),
+              _sectionCard(
+                icon: Icons.visibility_rounded,
+                title: "Viewing summary of ${_viewingList.length}",
+                subtitle: "People who shared their report with you",
+                child: _buildAcceptedSharesList(
+                  _viewingList,
+                  "No one shared with you yet",
+                  "When someone shares their report and you accept, their name will appear here.",
+                  isViewing: true,
+                ),
+              ),
+
+              const SizedBox(height: 16),
+
+              _sectionCard(
+                icon: Icons.share_rounded,
+                title: "Sharing summary with ${_sharingList.length}",
+                subtitle: "People viewing your report",
+                child: _buildAcceptedSharesList(
+                  _sharingList,
+                  "Not sharing with anyone yet",
+                  "Once someone accepts your share request, you'll share your report with them.",
+                  isViewing: false,
+                ),
+              ),
+
+              const SizedBox(height: 16),
+
+              if (_incomingRequests.isNotEmpty)
+                _sectionCard(
+                  icon: Icons.mail_rounded,
+                  title: "Share Requests",
+                  subtitle: "Accept or decline requests",
+                  child: _buildPendingRequestsList(),
+                ),
+
+              if (_incomingRequests.isNotEmpty)
+                const SizedBox(height: 16),
+
+              _sectionCard(
+                icon: Icons.person_add_rounded,
+                title: "Add people",
+                subtitle: "Share your summary or request theirs",
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _emailsInput,
+                    keyboardType: TextInputType.emailAddress,
+                    style: const TextStyle(color: _textPrimary),
+                    decoration: _dec("Email address", Icons.email_outlined),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    Checkbox(
+                      value: _shareMyReport,
+                      onChanged: (v) => setState(() => _shareMyReport = v ?? false),
+                      fillColor: WidgetStatePropertyAll(_accentCyan.withOpacity(0.3)),
+                      checkColor: _accentCyan,
+                      side: BorderSide(color: _accentCyan.withOpacity(0.5)),
+                    ),
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () => setState(() => _shareMyReport = !_shareMyReport),
+                        child: const Text("Share my summary",
+                            style: TextStyle(color: _textPrimary, fontSize: 13)),
+                      ),
+                    ),
+                  ]),
+                  Row(children: [
+                    Checkbox(
+                      value: _requestTheirReport,
+                      onChanged: (v) => setState(() => _requestTheirReport = v ?? false),
+                      fillColor: WidgetStatePropertyAll(_accentCyan.withOpacity(0.3)),
+                      checkColor: _accentCyan,
+                      side: BorderSide(color: _accentCyan.withOpacity(0.5)),
+                    ),
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () => setState(() => _requestTheirReport = !_requestTheirReport),
+                        child: const Text("Request their summary",
+                            style: TextStyle(color: _textPrimary, fontSize: 13)),
+                      ),
+                    ),
+                  ]),
+                  const SizedBox(height: 12),
+                  if (_addError.isNotEmpty)
+                    Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_addError, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+                  if (_addSuccess.isNotEmpty)
+                    Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_addSuccess, style: const TextStyle(color: _accentCyan, fontSize: 12))),
+                  SizedBox(
+                    height: 46,
+                    child: ElevatedButton.icon(
+                      onPressed: _addLoading || (!_shareMyReport && !_requestTheirReport) ? null : _addShareTarget,
+                      icon: _addLoading
+                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                          : const Icon(Icons.send_rounded, size: 18),
+                      label: const Text("Send Request", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _accentCyan,
+                        foregroundColor: _bgDarkest,
+                        disabledBackgroundColor: _accentCyan.withOpacity(0.4),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        elevation: 0,
+                      ),
+                    ),
                   ),
                 ]),
-              )),
-              const SizedBox(height: 14),
-            ],
-            const Text("Add a loved one's email to share your report:", style: TextStyle(color: Colors.grey, fontSize: 12)),
-            const SizedBox(height: 8),
-            TextField(controller: _shareEmailCtrl, keyboardType: TextInputType.emailAddress, style: const TextStyle(color: Colors.black), decoration: _dec("Their Email Address", Icons.email_outlined)),
-            const SizedBox(height: 12),
-            if (_shareError.isNotEmpty)   Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_shareError,   style: const TextStyle(color: Colors.redAccent,       fontSize: 12))),
-            if (_shareSuccess.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_shareSuccess, style: const TextStyle(color: Color(0xFF4CAF50),       fontSize: 12))),
-            SizedBox(
-              height: 46,
-              child: ElevatedButton.icon(
-                onPressed: _shareLoading ? null : _addShareTarget,
-                icon: _shareLoading
-                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                    : const Icon(Icons.add_rounded, size: 18),
-                label: const Text("Share My Report", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF4CAF50), foregroundColor: Colors.white, disabledBackgroundColor: const Color(0xFF4CAF50).withOpacity(0.4), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), elevation: 0),
               ),
-            ),
-          ]),
-        ),
 
-        const SizedBox(height: 16),
+              const SizedBox(height: 20),
 
-        // ── RECEIVE ──────────────────────────────────────────────────────────
-        _sectionCard(
-          icon: Icons.visibility_rounded,
-          title: "Receive Report",
-          subtitle: "View a loved one's usage report",
-          expanded: _receiveExpanded,
-          onToggle: () {
-            if (_receiveExpanded && _receiveLiveActive) _stopReceiveView();
-            setState(() { _receiveExpanded = !_receiveExpanded; _receiveError = ""; });
-          },
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            const SizedBox(height: 16),
-            const Text("Enter their email and password to view their report.\nThey must have shared their report with you first.",
-                style: TextStyle(color: Colors.grey, fontSize: 12, height: 1.5)),
-            const SizedBox(height: 12),
-            TextField(controller: _receiveEmailCtrl, keyboardType: TextInputType.emailAddress, style: const TextStyle(color: Colors.black), enabled: !_receiveLiveActive, decoration: _dec("Their Email Address", Icons.email_outlined)),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _receivePasswordCtrl,
-              obscureText: _receiveObscure,
-              style: const TextStyle(color: Colors.black),
-              enabled: !_receiveLiveActive,
-              onSubmitted: (_) { if (!_receiveLiveActive) _startReceiveView(); },
-              decoration: _dec("Their Password", Icons.lock_outline_rounded,
-                  suffix: IconButton(
-                    icon: Icon(_receiveObscure ? Icons.visibility_off_outlined : Icons.visibility_outlined, color: Colors.grey, size: 20),
-                    onPressed: () => setState(() => _receiveObscure = !_receiveObscure),
-                  )),
-            ),
-            const SizedBox(height: 14),
-            if (_receiveError.isNotEmpty)
-              Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_receiveError, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
-            Row(children: [
-              Expanded(
-                child: SizedBox(height: 46,
-                  child: ElevatedButton.icon(
-                    onPressed: (_receiveConnecting || _receiveLiveActive) ? null : _startReceiveView,
-                    icon: _receiveConnecting
-                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                        : const Icon(Icons.live_tv_rounded, size: 18),
-                    label: Text(_receiveConnecting ? "Connecting…" : _receiveLiveActive ? "Live ●" : "Start Live View", style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF4CAF50), foregroundColor: Colors.white, disabledBackgroundColor: const Color(0xFF4CAF50).withOpacity(0.4), disabledForegroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), elevation: 0),
+              if (_viewingEmail != null)
+                _sectionCard(
+                  icon: Icons.groups_rounded,
+                  title: "View Report",
+                  subtitle: "Viewing $_receivedPersonName",
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 16),
+                    child: _buildViewingPanel(),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(height: 46,
-                child: ElevatedButton.icon(
-                  onPressed: _receiveLiveActive ? _stopReceiveView : null,
-                  icon: const Icon(Icons.stop_rounded, size: 18),
-                  label: const Text("Stop", style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white, disabledBackgroundColor: Colors.red.withOpacity(0.4), disabledForegroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), elevation: 0),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 16),
-            if (_receiveLiveActive) ...[
-              if (_receivedRows.isEmpty && _receivedRawReport.isEmpty)
-                const Center(child: Padding(padding: EdgeInsets.symmetric(vertical: 16),
-                    child: Column(children: [
-                      CircularProgressIndicator(color: Color(0xFF4CAF50), strokeWidth: 2),
-                      SizedBox(height: 12),
-                      Text("Waiting for next report upload…", style: TextStyle(color: Colors.grey, fontSize: 13)),
-                    ])))
-              else ...[
-                Text("${_receivedPersonName.isNotEmpty ? _receivedPersonName : 'Their'}'s Overview",
-                    style: const TextStyle(color: Colors.black, fontSize: 14, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 10),
-                _buildReceivedStatsRow(),
-                const SizedBox(height: 16),
-                _reportCard(
-                  title: _receivedPersonName.isNotEmpty ? "$_receivedPersonName — Today's Usage" : "Today's Usage",
-                  lastUpdated: _receivedLastUpdated,
-                  rows: _receivedRows,
-                  rawReport: _receivedRawReport,
-                  othersExpanded: _receivedOthersExpanded,
-                  onToggleOthers: () => setState(() => _receivedOthersExpanded = !_receivedOthersExpanded),
-                ),
-                const SizedBox(height: 14),
-                _buildStatusChips(screenTimeStatus: _receivedScreenTimeStatus, focusTimeStatus: _receivedFocusTimeStatus, sleepImpactStatus: _receivedSleepImpactStatus),
-                const SizedBox(height: 8),
-              ],
-            ],
-          ]),
-        ),
 
-        const SizedBox(height: 20),
-      ]),
+              const SizedBox(height: 20),
+            ]),
+          ),
+        ),
+      ],
     );
   }
 }

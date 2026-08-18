@@ -1,20 +1,17 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
 import 'services/email_service.dart';
 
 ////////////////////////////////////////////////////////////
-/// OTP SCREEN
-/// Shows 6 individual digit boxes.
-/// Reads the OTP stored in Firestore users/{email}.otp
-/// (written by RegisterScreen).
-/// On success → marks verified:true in Firestore → LoginScreen.
-///
-/// In production, replace the Firestore OTP read with an
-/// email-delivery service (SendGrid, Firebase Extensions, etc.)
-/// and remove the OTP from the Firestore document.
+/// OTP SCREEN (UPDATED)
+/// - 10 minute timer for OTP validity
+/// - Same OTP on resend within 10 minutes
+/// - New OTP generated on resend after 10 minutes
+/// - Back button to return to register
+/// - Success screen shown before redirect to login
 ////////////////////////////////////////////////////////////
 
 class OtpScreen extends StatefulWidget {
@@ -28,41 +25,113 @@ class OtpScreen extends StatefulWidget {
 }
 
 class _OtpScreenState extends State<OtpScreen> {
-  // ── 6 controllers + focus nodes ───────────────────────────────────────────
-  final List<TextEditingController> _controllers =
-  List.generate(6, (_) => TextEditingController());
-  final List<FocusNode> _focusNodes =
-  List.generate(6, (_) => FocusNode());
+  // ── Controllers ───────────────────────────────────────────────────────────
+  final _otpCtrl = TextEditingController();
 
-  bool   _loading = false;
-  bool   _resending = false;
-  String _error   = "";
-  String _success = "";
+  // ── State ─────────────────────────────────────────────────────────────────
+  bool _loading = false;
+  bool _resending = false;
+  String _error = "";
+  int _secondsRemaining = 600; // 10 minutes
+  bool _canResend = false;
+  bool _verified = false;
+  late Timer _timer;
+
+  // ── Timer management ──────────────────────────────────────────────────────
+  DateTime? _otpCreatedAt;
+
+  @override
+  void initState() {
+    super.initState();
+    _startTimer();
+    _fetchOtpCreatedTime();
+  }
 
   @override
   void dispose() {
-    for (final c in _controllers) { c.dispose(); }
-    for (final f in _focusNodes)  { f.dispose(); }
+    _otpCtrl.dispose();
+    _timer.cancel();
     super.dispose();
   }
 
-  // ── Get entered OTP ───────────────────────────────────────────────────────
+  // ── Fetch OTP created time from Firestore ────────────────────────────────
+  Future<void> _fetchOtpCreatedTime() async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection("users")
+          .doc(widget.email)
+          .get();
 
-  String get _enteredOtp =>
-      _controllers.map((c) => c.text).join();
+      if (doc.exists) {
+        final otpCreatedAtStr = doc.data()?["otpCreatedAt"] as String?;
+        if (otpCreatedAtStr != null) {
+          _otpCreatedAt = DateTime.parse(otpCreatedAtStr);
+          _updateTimerFromCreatedTime();
+        }
+      }
+    } catch (e) {
+      debugPrint("Error fetching OTP created time: $e");
+    }
+  }
 
-  // ── Verify ────────────────────────────────────────────────────────────────
+  // ── Update timer based on OTP creation time ───────────────────────────────
+  void _updateTimerFromCreatedTime() {
+    if (_otpCreatedAt == null) return;
 
-  Future<void> _verify() async {
-    setState(() { _error = ""; _success = ""; });
+    final now = DateTime.now();
+    final elapsed = now.difference(_otpCreatedAt!).inSeconds;
+    final remaining = 600 - elapsed; // 600 = 10 minutes
 
-    final entered = _enteredOtp.trim();
-    if (entered.length < 6) {
-      setState(() { _error = "Please enter all 6 digits"; });
+    if (remaining <= 0) {
+      setState(() {
+        _secondsRemaining = 0;
+        _canResend = true;
+      });
+      _timer.cancel();
+    } else {
+      setState(() {
+        _secondsRemaining = remaining;
+        _canResend = false;
+      });
+    }
+  }
+
+  // ── Start countdown timer ─────────────────────────────────────────────────
+  void _startTimer() {
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      setState(() {
+        if (_secondsRemaining > 0) {
+          _secondsRemaining--;
+        } else {
+          _canResend = true;
+          _timer.cancel();
+        }
+      });
+    });
+  }
+
+  // ── Format time remaining ─────────────────────────────────────────────────
+  String _formatTime(int seconds) {
+    final minutes = seconds ~/ 60;
+    final secs = seconds % 60;
+    return "${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}";
+  }
+
+  // ── Verify OTP ────────────────────────────────────────────────────────────
+  Future<void> _verifyOtp() async {
+    final otp = _otpCtrl.text.trim();
+
+    if (otp.isEmpty) {
+      setState(() { _error = "Please enter the OTP"; });
       return;
     }
 
-    setState(() { _loading = true; });
+    if (otp.length != 6 || !RegExp(r'^[0-9]+$').hasMatch(otp)) {
+      setState(() { _error = "OTP must be 6 digits"; });
+      return;
+    }
+
+    setState(() { _loading = true; _error = ""; });
 
     try {
       final doc = await FirebaseFirestore.instance
@@ -72,7 +141,7 @@ class _OtpScreenState extends State<OtpScreen> {
 
       if (!doc.exists) {
         setState(() {
-          _error   = "Registration record not found. Please register again.";
+          _error = "User not found. Please register again.";
           _loading = false;
         });
         return;
@@ -80,106 +149,134 @@ class _OtpScreenState extends State<OtpScreen> {
 
       final data = doc.data()!;
       final storedOtp = data["otp"] as String? ?? "";
+      final otpCreatedAtStr = data["otpCreatedAt"] as String?;
 
-      // Optional: check OTP expiry (10 minutes)
-      final createdAt = data["otpCreatedAt"] as String? ?? "";
-      if (createdAt.isNotEmpty) {
-        final created = DateTime.tryParse(createdAt);
-        if (created != null &&
-            DateTime.now().difference(created).inMinutes > 10) {
+      // Check if OTP matches
+      if (storedOtp != otp) {
+        setState(() {
+          _error = "Invalid OTP. Please try again.";
+          _loading = false;
+        });
+        return;
+      }
+
+      // Check if OTP has expired (10 minutes)
+      if (otpCreatedAtStr != null) {
+        final otpCreatedAt = DateTime.parse(otpCreatedAtStr);
+        final now = DateTime.now();
+        final elapsedSeconds = now.difference(otpCreatedAt).inSeconds;
+
+        if (elapsedSeconds > 600) {
           setState(() {
-            _error   = "OTP expired. Please request a new one.";
+            _error = "OTP expired. Request a new one.";
             _loading = false;
           });
           return;
         }
       }
 
-      if (entered != storedOtp) {
-        setState(() {
-          _error   = "Incorrect OTP. Please try again.";
-          _loading = false;
-        });
-        return;
-      }
-
-      // Mark verified & clear OTP
+      // Mark user as verified
       await FirebaseFirestore.instance
           .collection("users")
           .doc(widget.email)
-          .update({
-        "verified": true,
-        "otp": FieldValue.delete(),
-        "otpCreatedAt": FieldValue.delete(),
-        "verifiedAt": DateTime.now().toIso8601String(),
-      });
+          .update({"verified": true});
 
+      setState(() { _loading = false; _verified = true; });
+
+      // Show success screen for 2 seconds, then navigate to login
+      await Future.delayed(const Duration(seconds: 2));
       if (!mounted) return;
+
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const LoginScreen()),
       );
     } catch (e) {
       setState(() {
-        _error   = "Verification failed. Please try again.";
+        _error = "Verification failed. Please try again.";
         _loading = false;
       });
-      debugPrint("OTP verify error: $e");
+      debugPrint("OTP verification error: $e");
     }
   }
 
   // ── Resend OTP ────────────────────────────────────────────────────────────
-
-  Future<void> _resend() async {
-    setState(() {
-      _resending = true;
-      _error = "";
-      _success = "";
-    });
+  Future<void> _resendOtp() async {
+    setState(() { _resending = true; _error = ""; });
 
     try {
-      final otp =
-      (100000 + (DateTime.now().millisecondsSinceEpoch % 900000))
-          .toString();
-
-      // Update OTP in Firestore
-      await FirebaseFirestore.instance
+      final doc = await FirebaseFirestore.instance
           .collection("users")
           .doc(widget.email)
-          .update({
-        "otp": otp,
-        "otpCreatedAt": DateTime.now().toIso8601String(),
-      });
+          .get();
 
-      // Send OTP email
-      final emailSent = await EmailService.sendOtpEmail(
-        email: widget.email,
-        otp: otp,
-      );
-
-      if (!emailSent) {
+      if (!doc.exists) {
         setState(() {
-          _error = "Failed to send email OTP.";
+          _error = "User not found. Please register again.";
           _resending = false;
         });
         return;
       }
 
-      setState(() {
-        _success = "A new OTP has been sent to ${widget.email}";
-        _resending = false;
-      });
+      final data = doc.data()!;
+      final otpCreatedAtStr = data["otpCreatedAt"] as String?;
+      String newOtp = data["otp"] as String? ?? "";
+      DateTime otpCreatedAt = DateTime.now();
 
-      for (final c in _controllers) {
-        c.clear();
+      // Check if 10 minutes have passed
+      if (otpCreatedAtStr != null) {
+        otpCreatedAt = DateTime.parse(otpCreatedAtStr);
+        final now = DateTime.now();
+        final elapsedSeconds = now.difference(otpCreatedAt).inSeconds;
+
+        if (elapsedSeconds > 600) {
+          // 10 minutes passed: Generate NEW OTP
+          newOtp = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000))
+              .toString();
+          otpCreatedAt = DateTime.now();
+
+          await FirebaseFirestore.instance
+              .collection("users")
+              .doc(widget.email)
+              .update({
+            "otp": newOtp,
+            "otpCreatedAt": otpCreatedAt.toIso8601String(),
+          });
+
+          // Reset timer
+          _timer.cancel();
+          setState(() {
+            _secondsRemaining = 600;
+            _canResend = false;
+            _otpCreatedAt = otpCreatedAt;
+          });
+          _startTimer();
+        }
       }
 
-      _focusNodes[0].requestFocus();
+      // Send OTP email (same or new)
+      final sent = await EmailService.sendOtpEmail(
+        email: widget.email,
+        otp: newOtp,
+      );
+
+      setState(() { _resending = false; });
+
+      if (!mounted) return;
+
+      if (sent) {
+        setState(() {
+          _error = "OTP sent successfully!";
+        });
+      } else {
+        setState(() {
+          _error = "Failed to send OTP. Please try again.";
+        });
+      }
     } catch (e) {
       setState(() {
-        _error = "Failed to resend OTP. Try again.";
+        _error = "Resend failed. Please try again.";
         _resending = false;
       });
-
       debugPrint("Resend OTP error: $e");
     }
   }
@@ -188,34 +285,97 @@ class _OtpScreenState extends State<OtpScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Show success screen if verified
+    if (_verified) {
+      return Scaffold(
+        backgroundColor: const Color(0xFFFFFFFF),
+        body: SafeArea(
+          child: Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                // ── Success animation ──────────────────────────────────────
+                Container(
+                  width: 120,
+                  height: 120,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF4CAF50),
+                    borderRadius: BorderRadius.circular(60),
+                  ),
+                  child: const Center(
+                    child: Icon(
+                      Icons.check_rounded,
+                      size: 60,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 28),
+
+                // ── Success message ────────────────────────────────────────
+                const Text(
+                  "Email Verified Successfully!",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.deepPurple,
+                  ),
+                ),
+                const SizedBox(height: 12),
+
+                const Text(
+                  "Your account is all set. Redirecting to login...",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: Colors.grey,
+                  ),
+                ),
+                const SizedBox(height: 28),
+
+                // ── Loading indicator ──────────────────────────────────────
+                const CircularProgressIndicator(
+                  color: Color(0xFF48249A),
+                  strokeWidth: 2.5,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Regular OTP verification screen
     return Scaffold(
       backgroundColor: const Color(0xFFFFFFFF),
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        elevation: 0,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded, color: Colors.deepPurple),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: const Text(
+          "Verify Email",
+          style: TextStyle(
+            color: Colors.deepPurple,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        centerTitle: true,
+      ),
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
+            padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
 
-                // ── Logo ───────────────────────────────────────────────────
-                Center(
-                  child: Image.asset(
-                    'assets/logo.png',
-                    height: 200,
-                    width: 500,
-                    fit: BoxFit.fill,
-                    errorBuilder: (_, __, ___) => const Icon(
-                      Icons.security_rounded,
-                      size: 100,
-                      color: Color(0xFF4CAF50),
-                    ),
-                  ),
-                ),
-
                 // ── Heading ────────────────────────────────────────────────
                 const Text(
-                  "Verify Your Email",
+                  "Enter OTP",
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 24,
@@ -224,75 +384,73 @@ class _OtpScreenState extends State<OtpScreen> {
                     letterSpacing: 0.3,
                   ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
+
                 Text(
-                  "We've sent a 6-digit code to\n${widget.email}",
+                  "We sent a code to ${widget.email}",
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13, color: Colors.black54),
+                  style: const TextStyle(fontSize: 13, color: Colors.grey),
                 ),
                 const SizedBox(height: 32),
 
-                // ── 6 OTP boxes ────────────────────────────────────────────
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: List.generate(6, (index) {
-                    return SizedBox(
-                      width: 46,
-                      height: 56,
-                      child: TextField(
-                        controller: _controllers[index],
-                        focusNode: _focusNodes[index],
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.black,
-                          fontSize: 22,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.digitsOnly,
-                          LengthLimitingTextInputFormatter(1),
-                        ],
-                        decoration: InputDecoration(
-                          filled: true,
-                          fillColor: const Color(0xFFF5F5F5),
-                          counterText: "",
-                          contentPadding: EdgeInsets.zero,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide:
-                            const BorderSide(color: Color(0xFFDDDDDD)),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: const BorderSide(
-                                color: Color(0xFF48249A), width: 2),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide:
-                            const BorderSide(color: Color(0xFFDDDDDD)),
-                          ),
-                        ),
-                        onChanged: (val) {
-                          if (val.isNotEmpty && index < 5) {
-                            _focusNodes[index + 1].requestFocus();
-                          } else if (val.isEmpty && index > 0) {
-                            _focusNodes[index - 1].requestFocus();
-                          }
-                          // Auto-submit when last digit entered
-                          if (index == 5 && val.isNotEmpty) {
-                            _verify();
-                          }
-                        },
-                      ),
-                    );
-                  }),
+                // ── OTP Input ──────────────────────────────────────────────
+                TextField(
+                  controller: _otpCtrl,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.black,
+                    fontSize: 28,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 8,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: "OTP",
+                    labelStyle: const TextStyle(color: Colors.grey),
+                    filled: true,
+                    fillColor: const Color(0xFFFFFFFF),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: Color(0xFF000000)),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: Color(0xFF000000), width: 1.5),
+                    ),
+                    counterText: "",
+                  ),
                 ),
-                const SizedBox(height: 28),
+                const SizedBox(height: 20),
+
+                // ── Timer display ──────────────────────────────────────────
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF5F5F5),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.schedule_rounded, color: Colors.deepPurple, size: 18),
+                      const SizedBox(width: 8),
+                      Text(
+                        _canResend ? "OTP Expired" : "Expires in ${_formatTime(_secondsRemaining)}",
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: _canResend ? Colors.redAccent : Colors.deepPurple,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
 
                 // ── Error ──────────────────────────────────────────────────
-                if (_error.isNotEmpty)
+                if (_error.isNotEmpty && !_error.contains("successfully"))
                   Padding(
                     padding: const EdgeInsets.only(bottom: 14),
                     child: Text(
@@ -303,12 +461,12 @@ class _OtpScreenState extends State<OtpScreen> {
                     ),
                   ),
 
-                // ── Success ────────────────────────────────────────────────
-                if (_success.isNotEmpty)
+                // ── Success message ────────────────────────────────────────
+                if (_error.isNotEmpty && _error.contains("successfully"))
                   Padding(
                     padding: const EdgeInsets.only(bottom: 14),
                     child: Text(
-                      _success,
+                      _error,
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                           color: Color(0xFF4CAF50), fontSize: 13),
@@ -319,7 +477,7 @@ class _OtpScreenState extends State<OtpScreen> {
                 SizedBox(
                   height: 52,
                   child: ElevatedButton(
-                    onPressed: _loading ? null : _verify,
+                    onPressed: _loading ? null : _verifyOtp,
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFF48249A),
                       foregroundColor: Colors.white,
@@ -337,41 +495,31 @@ class _OtpScreenState extends State<OtpScreen> {
                           color: Colors.white, strokeWidth: 2.5),
                     )
                         : const Text(
-                      "Verify & Continue",
+                      "Verify OTP",
                       style: TextStyle(
                           fontSize: 16, fontWeight: FontWeight.w600),
                     ),
                   ),
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 16),
 
-                // ── Resend ─────────────────────────────────────────────────
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Text(
-                      "Didn't receive a code?  ",
-                      style: TextStyle(color: Colors.grey, fontSize: 13),
+                // ── Resend OTP ─────────────────────────────────────────────
+                TextButton(
+                  onPressed: _resending || !_canResend ? null : _resendOtp,
+                  child: Text(
+                    _resending
+                        ? "Sending..."
+                        : (_canResend
+                        ? "Resend OTP"
+                        : "Resend OTP (${_formatTime(_secondsRemaining)})"),
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: (_canResend && !_resending)
+                          ? const Color(0xFF3A0CA3)
+                          : Colors.grey,
                     ),
-                    GestureDetector(
-                      onTap: _resending ? null : _resend,
-                      child: _resending
-                          ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                            color: Color(0xFF3A0CA3), strokeWidth: 2),
-                      )
-                          : const Text(
-                        "Resend",
-                        style: TextStyle(
-                          color: Color(0xFF3A0CA3),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
                 const SizedBox(height: 12),
               ],
