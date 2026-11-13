@@ -6,7 +6,7 @@ class EmailService {
   // Get your API key from: https://app.brevo.com/settings/keys/api
   static const String _apiKey      = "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"; // starts with xkeysib-
   static const String _fromEmail   = "neurowatchai03@gmail.com";
-  static const String _fromName    = "OTP Verification";
+  static const String _fromName    = "ScreeBit";
 
   // ══════════════════════════════════════════════════════════════════════
   // SEND OTP EMAIL (for email verification during registration)
@@ -32,7 +32,7 @@ class EmailService {
           'to': [
             {'email': email}
           ],
-          'subject': 'Your Verification Code',
+          'subject': 'ScreeBit – Your Verification Code',
           'htmlContent': _buildOtpHtml(otp, email),
         }),
       );
@@ -74,7 +74,7 @@ class EmailService {
           'to': [
             {'email': email}
           ],
-          'subject': 'Password Reset Code',
+          'subject': 'ScreeBit – Your Password Reset Code',
           'htmlContent': _buildResetHtml(code, email),
         }),
       );
@@ -117,7 +117,7 @@ class EmailService {
           'to': [
             {'email': toEmail}
           ],
-          'subject': '$sharerName shared their NeuroTrack report with you',
+          'subject': '$sharerName shared their ScreeBit report with you',
           'htmlContent': _buildShareInviteHtml(
             sharerName: sharerName,
             sharerEmail: sharerEmail,
@@ -156,16 +156,25 @@ class EmailService {
                       box-shadow:0 2px 8px rgba(0,0,0,0.08);
                       padding:40px 36px;">
           <tr>
+            <td align="center" style="padding-bottom:6px;">
+              <div style="font-size:14px;font-weight:700;letter-spacing:2px;
+                          color:#48249A;text-transform:uppercase;">
+                ScreeBit
+              </div>
+            </td>
+          </tr>
+          <tr>
             <td align="center" style="padding-bottom:24px;">
-              <div style="font-size:28px;font-weight:700;color:#48249A;">
-                Email Verification
+              <div style="font-size:26px;font-weight:700;color:#48249A;">
+                Verify Your ScreeBit Email
               </div>
             </td>
           </tr>
           <tr>
             <td style="font-size:15px;color:#444444;line-height:1.6;padding-bottom:28px;">
               Hi there,<br><br>
-              Use the code below to verify <strong>$email</strong>.
+              Thanks for signing up for <strong>ScreeBit</strong>. Enter the code
+              below in the app to verify <strong>$email</strong>.
               It expires in <strong>10 minutes</strong>.
             </td>
           </tr>
@@ -185,8 +194,15 @@ class EmailService {
             </td>
           </tr>
           <tr>
-            <td style="font-size:13px;color:#888888;line-height:1.5;">
-              If you did not request this, you can safely ignore this email.
+            <td style="font-size:13px;color:#888888;line-height:1.5;padding-bottom:20px;">
+              If you didn't create a ScreeBit account, you can safely ignore
+              this email.
+            </td>
+          </tr>
+          <tr>
+            <td style="font-size:12px;color:#aaaaaa;border-top:1px solid #eeeeee;padding-top:16px;">
+              This email was sent by ScreeBit because this address was used to
+              register.
             </td>
           </tr>
         </table>
@@ -196,7 +212,6 @@ class EmailService {
 </body>
 </html>
 """;
-
   /// HTML template for password reset code email
   static String _buildResetHtml(String code, String email) => """
 <!DOCTYPE html>
@@ -210,17 +225,27 @@ class EmailService {
                       box-shadow:0 2px 8px rgba(0,0,0,0.08);
                       padding:40px 36px;">
           <tr>
+            <td align="center" style="padding-bottom:6px;">
+              <div style="font-size:14px;font-weight:700;letter-spacing:2px;
+                          color:#48249A;text-transform:uppercase;">
+                ScreeBit
+              </div>
+            </td>
+          </tr>
+          <tr>
             <td align="center" style="padding-bottom:24px;">
-              <div style="font-size:28px;font-weight:700;color:#48249A;">
-                Password Reset
+              <div style="font-size:26px;font-weight:700;color:#48249A;">
+                Reset Your ScreeBit Password
               </div>
             </td>
           </tr>
           <tr>
             <td style="font-size:15px;color:#444444;line-height:1.6;padding-bottom:28px;">
               Hi there,<br><br>
-              We received a request to reset the password for <strong>$email</strong>.
-              Use the code below to proceed. It expires in <strong>10 minutes</strong>.
+              We received a request to reset the password of the
+              <strong>ScreeBit</strong> account linked to <strong>$email</strong>.
+              Enter the code below in the ScreeBit app to continue.
+              It expires in <strong>10 minutes</strong>.
             </td>
           </tr>
           <tr>
@@ -240,9 +265,15 @@ class EmailService {
           </tr>
           <tr>
             <td style="font-size:13px;color:#888888;line-height:1.5;padding-bottom:20px;">
-              <strong>Didn't request a password reset?</strong><br>
-              If you didn't request this, you can safely ignore this email.
-              Your password will remain unchanged.
+              <strong>Didn't request a ScreeBit password reset?</strong><br>
+              You can safely ignore this email. Your ScreeBit password will
+              remain unchanged.
+            </td>
+          </tr>
+          <tr>
+            <td style="font-size:12px;color:#aaaaaa;border-top:1px solid #eeeeee;padding-top:16px;">
+              This email was sent by ScreeBit because a password reset was
+              requested for this address.
             </td>
           </tr>
         </table>
@@ -270,9 +301,17 @@ class EmailService {
                       box-shadow:0 2px 8px rgba(0,0,0,0.08);
                       padding:40px 36px;">
           <tr>
+            <td align="center" style="padding-bottom:6px;">
+              <div style="font-size:14px;font-weight:700;letter-spacing:2px;
+                          color:#48249A;text-transform:uppercase;">
+                ScreeBit
+              </div>
+            </td>
+          </tr>
+          <tr>
             <td align="center" style="padding-bottom:24px;">
-              <div style="font-size:28px;font-weight:700;color:#48249A;">
-                You've Been Invited
+              <div style="font-size:26px;font-weight:700;color:#48249A;">
+                You've Been Invited to ScreeBit
               </div>
             </td>
           </tr>
@@ -280,7 +319,7 @@ class EmailService {
             <td style="font-size:15px;color:#444444;line-height:1.6;padding-bottom:24px;">
               Hi there,<br><br>
               <strong>$sharerName</strong> ($sharerEmail) wants to share their
-              digital wellbeing report with you on <strong>NeuroTrack</strong>.
+              digital wellbeing report with you on <strong>ScreeBit</strong>.
             </td>
           </tr>
           <tr>
@@ -292,15 +331,20 @@ class EmailService {
                           font-size:14px;
                           color:#48249A;
                           line-height:1.6;">
-                Download NeuroTrack and register with<br>
+                Download ScreeBit and register with<br>
                 <strong>$toEmail</strong><br>
                 to see their report automatically.
               </div>
             </td>
           </tr>
           <tr>
-            <td style="font-size:13px;color:#888888;line-height:1.5;">
+            <td style="font-size:13px;color:#888888;line-height:1.5;padding-bottom:20px;">
               If you weren't expecting this, you can safely ignore this email.
+            </td>
+          </tr>
+          <tr>
+            <td style="font-size:12px;color:#aaaaaa;border-top:1px solid #eeeeee;padding-top:16px;">
+              This email was sent by ScreeBit on behalf of $sharerName.
             </td>
           </tr>
         </table>

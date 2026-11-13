@@ -1,28 +1,30 @@
 import 'dart:typed_data';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'login_screen.dart';
+import 'theme_manager.dart';
+import 'main.dart';
 
-// ── Theme Constants (Same as Dashboard) ────────────────────────────────────
-const Color bgDarkest = Color(0xFF040B16);
-const Color bgLighter = Color(0xFF0F203C);
-const Color accentCyan = Color(0xFF00D4FF);
-const Color textPrimary = Colors.white;
-const Color textSecondary = Color(0xFF8E9EBB);
-final Color cardBackground = const Color(0xFF132A4A).withOpacity(0.5);
-const Color cardBorder = Color(0xFF1E3D6B);
+////////////////////////////////////////////////////////////
+/// PROFILE SCREEN - FIXED & ENHANCED
+/// - Works with email-based auth (not Firebase Auth)
+/// - Uses email as document ID in Firestore
+/// - Theme-aware colors (dynamic light/dark)
+/// - Password verification for delete account
+/// - Current password displayed visibly in change-password dialog
+////////////////////////////////////////////////////////////
 
 class ProfileScreen extends StatefulWidget {
   final String userEmail;
   final String userName;
 
-  const ProfileScreen({
+  ProfileScreen({
     super.key,
     required this.userEmail,
     required this.userName,
@@ -33,12 +35,54 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
+  // Keeps bottom-sheet content above both the Android/iOS system navigation
+  // area and the on-screen keyboard.
+  double _safeBottomInset(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return max(media.viewPadding.bottom, media.viewInsets.bottom);
+  }
   late String _userName = widget.userName;
   late String _userEmail = widget.userEmail;
   Uint8List? _profileImage;
-  bool _isDarkTheme = true;
+  bool _isDarkTheme = false;
   bool _isLoading = false;
   final ImagePicker _imagePicker = ImagePicker();
+
+  // THEME COLORS (Dynamic - updates with Theme.of(context))
+  Color get _bgDarkest =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgDarkest
+          : AppTheme.lightBgDarkest;
+
+  Color get _bgLighter =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgLighter
+          : AppTheme.lightBgLighter;
+
+  Color get _accentCyan =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkAccentCyan
+          : AppTheme.lightAccentCyan;
+
+  Color get _textPrimary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextPrimary
+          : AppTheme.lightTextPrimary;
+
+  Color get _textSecondary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextSecondary
+          : AppTheme.lightTextSecondary;
+
+  Color get _cardBackground =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBackground
+          : AppTheme.lightCardBackground;
+
+  Color get _cardBorder =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBorder
+          : AppTheme.lightCardBorder;
 
   @override
   void initState() {
@@ -48,33 +92,60 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _loadProfileData() async {
     final prefs = await SharedPreferences.getInstance();
+
     setState(() {
       _userName = prefs.getString("userName") ?? widget.userName;
       _userEmail = prefs.getString("userEmail") ?? widget.userEmail;
-      _isDarkTheme = prefs.getBool("isDarkTheme") ?? true;
+      _isDarkTheme = prefs.getBool("isDarkTheme") ?? false;
     });
 
-    // ✅ Load profile image from local storage
     await _loadProfileImageFromStorage();
   }
 
-  // ✅ FIXED: Add user-specific isolation
+  // ✅ FIXED: Load from local storage (primary), fallback to Firebase if needed
   Future<void> _loadProfileImageFromStorage() async {
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) return;
+      if (_userEmail.isEmpty) return;
 
+      // Step 1: Try local storage first (fastest)
       final directory = await getApplicationDocumentsDirectory();
-      final imageFile = File('${directory.path}/profile_image_$uid.png');  // ← Add UID
+      final imageFile = File('${directory.path}/profile_image_${_userEmail.hashCode}.png');
 
       if (await imageFile.exists()) {
-        final bytes = await imageFile.readAsBytes();
-        if (mounted) {
-          setState(() => _profileImage = bytes);
+        try {
+          final bytes = await imageFile.readAsBytes();
+          if (mounted && bytes.isNotEmpty) {
+            setState(() => _profileImage = bytes);
+            debugPrint('✅ Profile image loaded from local storage');
+            return; // ← Success, don't try Firebase
+          }
+        } catch (e) {
+          debugPrint('⚠️ Error reading local image file: $e');
+          // Continue to Firebase fallback
         }
       }
+
+      // Step 2: Fallback to Firebase Storage (if local doesn't exist or failed)
+      try {
+        final sanitizedEmail = _userEmail.replaceAll('@', '_').replaceAll('.', '_');
+        final storageRef = FirebaseStorage.instance
+            .ref()
+            .child('profile_images/$sanitizedEmail/avatar.png');
+
+        final bytes = await storageRef.getData(10 * 1024 * 1024); // 10MB max
+
+        if (bytes != null && bytes.isNotEmpty && mounted) {
+          // Save to local storage for next time
+          await imageFile.writeAsBytes(bytes);
+          setState(() => _profileImage = bytes);
+          debugPrint('✅ Profile image loaded from Firebase Storage');
+        }
+      } catch (e) {
+        // Firebase file doesn't exist yet - this is normal for new users
+        debugPrint('ℹ️ No profile image in Firebase (normal for new users): $e');
+      }
     } catch (e) {
-      print('Error loading profile image: $e');
+      debugPrint('Error loading profile image: $e');
     }
   }
 
@@ -94,326 +165,868 @@ class _ProfileScreenState extends State<ProfileScreen> {
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
   }
 
-  // ✅ IMPROVED: Save image to local storage AND Firebase
-  // ✅ FIXED version using Firebase Auth UID
+  // ✅ FIXED: Profile image upload (Local storage primary, Firebase async backup)
   Future<void> _changeProfileImage() async {
     try {
       final XFile? image = await _imagePicker.pickImage(source: ImageSource.gallery);
-      if (image != null) {
-        final bytes = await image.readAsBytes();
+      if (image == null) return;
 
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid == null) throw Exception("User not authenticated");
+      final bytes = await image.readAsBytes();
 
-        // ✅ Save to user-specific local file
+      if (_userEmail.isEmpty) {
+        _showErrorSnack("User email not found. Please log in again.");
+        return;
+      }
+
+      setState(() => _isLoading = true);
+
+      try {
+        // ✅ Step 1: Save to LOCAL STORAGE (primary - always works)
         final directory = await getApplicationDocumentsDirectory();
-        final imageFile = File('${directory.path}/profile_image_$uid.png');  // ← Add UID
+        final imageFile = File('${directory.path}/profile_image_${_userEmail.hashCode}.png');
         await imageFile.writeAsBytes(bytes);
+        debugPrint('✅ Profile image saved to local storage');
 
-        setState(() => _isLoading = true);
-        try {
-          // ✅ USE FIREBASE UID, NOT EMAIL
-          final uid = FirebaseAuth.instance.currentUser?.uid;
-          if (uid == null) throw Exception("User not authenticated");
+        // Update UI immediately from local storage
+        setState(() => _profileImage = bytes);
 
-          final storageRef = FirebaseStorage.instance
-              .ref()
-              .child('profile_images/$uid/avatar.png');  // ← Use UID instead of email
+        // ✅ Step 2: Upload to Firebase Storage ASYNC (backup - don't block UI)
+        // Don't await this - let it happen in background
+        _uploadProfileImageToFirebase(bytes);
 
-          await storageRef.putData(bytes);
+        // ✅ Step 3: Update Firestore metadata
+        await FirebaseFirestore.instance
+            .collection('users')
+            .doc(_userEmail)
+            .update({'profileImageUpdated': DateTime.now()});
 
-          setState(() => _profileImage = bytes);
-
-          // Save metadata to Firestore
-          await FirebaseFirestore.instance
-              .collection('users')
-              .doc(_userEmail)
-              .update({'profileImageUpdated': DateTime.now()});
-
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text("Profile image updated successfully")),
-            );
-          }
-        } catch (e) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text("Upload failed: $e")),
-            );
-          }
-        } finally {
-          if (mounted) setState(() => _isLoading = false);
+        if (mounted) {
+          _showSuccessSnack("Profile image updated successfully");
+        }
+      } catch (e) {
+        debugPrint('Error during profile image change: $e');
+        _showErrorSnack("Error: $e");
+        // Still show success if local storage worked
+        if (_profileImage != null) {
+          _showSuccessSnack("Image saved locally");
         }
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Error: $e")),
-        );
-      }
+      debugPrint('Error picking image: $e');
+      _showErrorSnack("Error: $e");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
+  // ✅ FIXED: Upload to Firebase Storage async (doesn't block UI or throw errors)
+  Future<void> _uploadProfileImageToFirebase(Uint8List bytes) async {
+    try {
+      if (_userEmail.isEmpty) return;
+
+      final sanitizedEmail = _userEmail.replaceAll('@', '_').replaceAll('.', '_');
+      final storageRef = FirebaseStorage.instance
+          .ref()
+          .child('profile_images/$sanitizedEmail/avatar.png');
+
+      // Upload with metadata
+      final settings = SettableMetadata(
+        contentType: 'image/png',
+        customMetadata: {'uploadedAt': DateTime.now().toIso8601String()},
+      );
+
+      await storageRef.putData(bytes, settings);
+      debugPrint('✅ Profile image uploaded to Firebase Storage');
+    } catch (e) {
+      debugPrint('⚠️ Firebase Storage upload failed (non-blocking): $e');
+      // Don't show error to user - local storage already worked
+    }
+  }
+
+  // ✅ FIXED: Personal Info Dialog
   void _showPersonalInfoDialog() {
     final nameController = TextEditingController(text: _userName);
     final emailController = TextEditingController(text: _userEmail);
 
-    showDialog(
+    showModalBottomSheet(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
-          "Personal Information",
-          style: TextStyle(
-            color: textPrimary,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        decoration: BoxDecoration(
+          color: _bgLighter,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameController,
-                style: const TextStyle(color: textPrimary),
-                decoration: InputDecoration(
-                  labelText: "Full Name",
-                  labelStyle: const TextStyle(color: textSecondary),
-                  filled: true,
-                  fillColor: bgDarkest,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: cardBorder),
+        padding: EdgeInsets.only(
+          bottom: _safeBottomInset(ctx),
+        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: _cardBorder,
+                    borderRadius: BorderRadius.circular(2),
                   ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: cardBorder),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: accentCyan),
+                  margin: EdgeInsets.only(bottom: 16),
+                ),
+                Text(
+                  "Personal Information",
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: emailController,
-                style: const TextStyle(color: textPrimary),
-                readOnly: true,
-                decoration: InputDecoration(
-                  labelText: "Email Address",
-                  labelStyle: const TextStyle(color: textSecondary),
-                  filled: true,
-                  fillColor: bgDarkest.withOpacity(0.5),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: cardBorder),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: cardBorder),
-                  ),
-                  hintText: "Email cannot be changed",
-                  hintStyle:
-                  const TextStyle(color: textSecondary, fontSize: 12),
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              "Cancel",
-              style: TextStyle(color: accentCyan, fontWeight: FontWeight.w600),
-            ),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final newName = nameController.text.trim();
-              if (newName.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text("Name cannot be empty")),
-                );
-                return;
-              }
-
-              // ✅ Update Firestore
-              try {
-                await FirebaseFirestore.instance
-                    .collection('users')
-                    .doc(_userEmail)
-                    .update({'displayName': newName});
-
-                // Update Firebase Auth
-                await FirebaseAuth.instance.currentUser
-                    ?.updateDisplayName(newName);
-
-                setState(() => _userName = newName);
-                await _saveProfileData();
-
-                if (mounted) {
-                  Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Personal information updated"),
-                      duration: Duration(seconds: 2),
+                SizedBox(height: 20),
+                TextField(
+                  controller: nameController,
+                  style: TextStyle(color: _textPrimary),
+                  decoration: InputDecoration(
+                    labelText: "Full Name",
+                    labelStyle: TextStyle(color: _textSecondary),
+                    filled: true,
+                    fillColor: _bgDarkest,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: _cardBorder),
                     ),
-                  );
-                }
-              } catch (e) {
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text("Error: $e")),
-                  );
-                }
-              }
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: accentCyan,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            child: const Text(
-              "Save",
-              style: TextStyle(
-                color: bgDarkest,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showAboutDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
-          "About NeuroTrack",
-          style: TextStyle(
-            color: textPrimary,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: cardBackground,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: cardBorder),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: _cardBorder),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: _accentCyan, width: 2),
+                    ),
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                SizedBox(height: 16),
+                TextField(
+                  controller: emailController,
+                  style: TextStyle(color: _textSecondary),
+                  readOnly: true,
+                  decoration: InputDecoration(
+                    labelText: "Email Address",
+                    labelStyle: TextStyle(color: _textSecondary),
+                    filled: true,
+                    fillColor: _bgDarkest.withOpacity(0.5),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: _cardBorder),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: _cardBorder),
+                    ),
+                    hintText: "Email cannot be changed",
+                    hintStyle: TextStyle(color: _textSecondary, fontSize: 12),
+                  ),
+                ),
+                SizedBox(height: 24),
+                Row(
                   children: [
-                    const Text(
-                      "NeuroTrack AI",
-                      style: TextStyle(
-                        color: textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        style: OutlinedButton.styleFrom(
+                          side: BorderSide(color: _accentCyan),
+                          padding: EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        child: Text(
+                          "Cancel",
+                          style: TextStyle(
+                            color: _accentCyan,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      "Version: 1.0.0",
-                      style: TextStyle(
-                        color: textSecondary,
-                        fontSize: 12,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      "A comprehensive digital wellness tracker designed to help you monitor and manage your screen time, focus hours, and overall digital health.",
-                      style: TextStyle(
-                        color: textSecondary,
-                        fontSize: 13,
-                        height: 1.6,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      "© 2024 NeuroTrack. All rights reserved.",
-                      style: TextStyle(
-                        color: textSecondary,
-                        fontSize: 11,
+                    SizedBox(width: 12),
+                    Expanded(
+                      child: ElevatedButton(
+                        onPressed: () => _updatePersonalInfo(nameController.text.trim(), ctx),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: _accentCyan,
+                          padding: EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        child: Text(
+                          "Save",
+                          style: TextStyle(
+                            color: _bgDarkest,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(height: 16),
-              const Text(
-                "Features",
-                style: TextStyle(
-                  color: textPrimary,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 8),
-              _buildFeatureItem(Icons.smartphone_rounded, "Screen Time Tracking",
-                  "Monitor your daily app usage"),
-              _buildFeatureItem(
-                  Icons.track_changes_rounded, "Focus Mode", "Stay focused with distraction control"),
-              _buildFeatureItem(Icons.bedtime_outlined, "Sleep Analytics",
-                  "Track your device usage impact on sleep"),
-              _buildFeatureItem(Icons.people_outline_rounded, "Family Controls",
-                  "Monitor your loved ones' digital wellness"),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              "Close",
-              style: TextStyle(color: accentCyan, fontWeight: FontWeight.w600),
+              ],
             ),
           ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  // ✅ FIXED: Update personal info using Firestore (email-based)
+  Future<void> _updatePersonalInfo(String newName, BuildContext ctx) async {
+    if (newName.isEmpty) {
+      _showErrorSnack("Name cannot be empty");
+      return;
+    }
+
+    setState(() => _isLoading = true);
+
+    try {
+      if (_userEmail.isEmpty) {
+        _showErrorSnack("User email not found");
+        return;
+      }
+
+      // Update Firestore using email as doc ID
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(_userEmail)
+          .update({'name': newName});
+
+      setState(() => _userName = newName);
+      await _saveProfileData();
+
+      if (mounted) {
+        Navigator.pop(ctx);
+        _showSuccessSnack("Personal information updated");
+      }
+    } catch (e) {
+      _showErrorSnack("Error: $e");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // Change password with current password displayed visibly
+  Future<void> _showChangePasswordDialog() async {
+    String currentPassword = "";
+
+    try {
+      if (_userEmail.isNotEmpty) {
+        final doc = await FirebaseFirestore.instance
+            .collection('users')
+            .doc(_userEmail)
+            .get();
+
+        if (doc.exists) {
+          currentPassword = doc.data()?['password'] as String? ?? "";
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading current password: $e');
+    }
+
+    final currentPasswordController =
+    TextEditingController(text: currentPassword);
+    final newPasswordController = TextEditingController();
+    final confirmPasswordController = TextEditingController();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDialogState) => Container(
+          decoration: BoxDecoration(
+            color: _bgLighter,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          padding: EdgeInsets.only(
+            bottom: _safeBottomInset(ctx),
+          ),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _cardBorder,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    margin: EdgeInsets.only(bottom: 16),
+                  ),
+                  Text(
+                    "Change Password",
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  SizedBox(height: 20),
+                  TextField(
+                    controller: currentPasswordController,
+                    readOnly: true,
+                    obscureText: false,
+                    style: TextStyle(color: _textPrimary),
+                    decoration: InputDecoration(
+                      labelText: "Current Password",
+                      labelStyle: TextStyle(color: _textSecondary),
+                      filled: true,
+                      fillColor: _bgDarkest,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _cardBorder),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _cardBorder),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _accentCyan, width: 2),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: 14),
+                  _buildPasswordField(
+                    controller: newPasswordController,
+                    label: "New Password",
+                    onStateChange: () => setDialogState(() {}),
+                  ),
+                  SizedBox(height: 14),
+                  _buildPasswordField(
+                    controller: confirmPasswordController,
+                    label: "Confirm Password",
+                    onStateChange: () => setDialogState(() {}),
+                  ),
+                  SizedBox(height: 24),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          style: OutlinedButton.styleFrom(
+                            side: BorderSide(color: _accentCyan),
+                            padding: EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(
+                            "Cancel",
+                            style: TextStyle(
+                              color: _accentCyan,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: () => _updatePassword(
+                            currentPasswordController.text,
+                            newPasswordController.text,
+                            confirmPasswordController.text,
+                            ctx,
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _accentCyan,
+                            padding: EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(
+                            "Update",
+                            style: TextStyle(
+                              color: _bgDarkest,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPasswordField({
+    required TextEditingController controller,
+    required String label,
+    required VoidCallback onStateChange,
+  }) {
+    return StatefulBuilder(
+      builder: (context, setState) {
+        bool obscureText = true;
+        return TextField(
+          controller: controller,
+          obscureText: obscureText,
+          style: TextStyle(color: _textPrimary),
+          decoration: InputDecoration(
+            labelText: label,
+            labelStyle: TextStyle(color: _textSecondary),
+            filled: true,
+            fillColor: _bgDarkest,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: _cardBorder),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: _cardBorder),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: _accentCyan, width: 2),
+            ),
+            suffixIcon: IconButton(
+              icon: Icon(
+                obscureText ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+                color: _textSecondary,
+              ),
+              onPressed: () => setState(() => obscureText = !obscureText),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // ✅ FIXED: Update password using Firestore (email-based, no Firebase Auth)
+  Future<void> _updatePassword(
+      String currentPassword,
+      String newPassword,
+      String confirmPassword,
+      BuildContext ctx,
+      ) async {
+    // Validation
+    if (currentPassword.isEmpty || newPassword.isEmpty || confirmPassword.isEmpty) {
+      _showErrorSnack("All fields are required");
+      return;
+    }
+
+    if (newPassword != confirmPassword) {
+      _showErrorSnack("Passwords do not match");
+      return;
+    }
+
+    if (newPassword.length < 8) {
+      _showErrorSnack("Password must be at least 8 characters");
+      return;
+    }
+
+    if (newPassword == currentPassword) {
+      _showErrorSnack("New password must be different from current password");
+      return;
+    }
+
+    setState(() => _isLoading = true);
+
+    try {
+      if (_userEmail.isEmpty) {
+        _showErrorSnack("User email not found");
+        return;
+      }
+
+      // Fetch current user data from Firestore
+      final doc = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(_userEmail)
+          .get();
+
+      if (!doc.exists) {
+        _showErrorSnack("User not found");
+        return;
+      }
+
+      final userData = doc.data()!;
+      final storedPassword = userData['password'] as String? ?? "";
+
+      // Verify current password
+      if (storedPassword != currentPassword) {
+        _showErrorSnack("Current password is incorrect");
+        setState(() => _isLoading = false);
+        return;
+      }
+
+      // Update password in Firestore
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(_userEmail)
+          .update({'password': newPassword});
+
+      if (mounted) {
+        Navigator.pop(ctx);
+        _showSuccessSnack("Password changed successfully");
+      }
+    } catch (e) {
+      _showErrorSnack("Error: $e");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // 🔐 NEW: Password verification dialog for delete account
+  Future<bool> _showDeleteAccountPasswordDialog() async {
+    final passwordController = TextEditingController();
+    bool obscureText = true;
+    bool isVerifying = false;
+
+    final result = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDialogState) => Container(
+          decoration: BoxDecoration(
+            color: _bgLighter,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          padding: EdgeInsets.only(
+            bottom: _safeBottomInset(ctx),
+          ),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _cardBorder,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    margin: EdgeInsets.only(bottom: 16),
+                  ),
+                  Text(
+                    "Confirm Your Password",
+                    style: TextStyle(
+                      color: Colors.redAccent,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  SizedBox(height: 12),
+                  Text(
+                    "Enter your password to delete your account",
+                    style: TextStyle(
+                      color: _textSecondary,
+                      fontSize: 13,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  SizedBox(height: 24),
+                  StatefulBuilder(
+                    builder: (context, setFieldState) => TextField(
+                      controller: passwordController,
+                      obscureText: obscureText,
+                      style: TextStyle(color: _textPrimary),
+                      decoration: InputDecoration(
+                        labelText: "Password",
+                        labelStyle: TextStyle(color: _textSecondary),
+                        filled: true,
+                        fillColor: _bgDarkest,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: _cardBorder),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: _cardBorder),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: Colors.redAccent, width: 2),
+                        ),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            obscureText ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+                            color: _textSecondary,
+                          ),
+                          onPressed: () => setFieldState(() => obscureText = !obscureText),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: 24),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(ctx, false),
+                          style: OutlinedButton.styleFrom(
+                            side: BorderSide(color: _accentCyan),
+                            padding: EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(
+                            "Cancel",
+                            style: TextStyle(
+                              color: _accentCyan,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: isVerifying
+                              ? null
+                              : () async {
+                            setDialogState(() => isVerifying = true);
+
+                            try {
+                              if (_userEmail.isEmpty) {
+                                _showErrorSnack("User email not found");
+                                setDialogState(() => isVerifying = false);
+                                return;
+                              }
+
+                              // Verify password from Firestore
+                              final doc = await FirebaseFirestore.instance
+                                  .collection('users')
+                                  .doc(_userEmail)
+                                  .get();
+
+                              if (!doc.exists) {
+                                _showErrorSnack("User not found");
+                                setDialogState(() => isVerifying = false);
+                                return;
+                              }
+
+                              final storedPassword = doc.data()?['password'] as String? ?? "";
+
+                              if (storedPassword == passwordController.text) {
+                                // ✅ Password correct
+                                if (mounted) Navigator.pop(ctx, true);
+                                _showSuccessSnack("Password verified");
+                              } else {
+                                // ❌ Password incorrect
+                                _showErrorSnack("Incorrect password");
+                                setDialogState(() => isVerifying = false);
+                              }
+                            } catch (e) {
+                              _showErrorSnack("Error verifying password: $e");
+                              setDialogState(() => isVerifying = false);
+                            }
+                          },
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.redAccent,
+                            padding: EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            disabledBackgroundColor: Colors.redAccent.withOpacity(0.5),
+                          ),
+                          child: isVerifying
+                              ? SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              color: Colors.white,
+                              strokeWidth: 2,
+                            ),
+                          )
+                              : Text(
+                            "Verify",
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    ) ?? false;
+
+    return result;
+  }
+
+  void _showAboutDialog() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        decoration: BoxDecoration(
+          color: _bgLighter,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 20,
+              bottom: 20 + _safeBottomInset(ctx),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _cardBorder,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    margin: EdgeInsets.only(bottom: 16),
+                  ),
+                ),
+                Text(
+                  "About ScreeBit",
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                SizedBox(height: 16),
+                Container(
+                  padding: EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: _cardBackground,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _cardBorder),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        "ScreeBit AI",
+                        style: TextStyle(
+                          color: _textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        "Version: 1.0.0",
+                        style: TextStyle(color: _textSecondary, fontSize: 12),
+                      ),
+                      SizedBox(height: 12),
+                      Text(
+                        "A comprehensive digital wellness tracker designed to help you monitor and manage your screen time, focus hours, and overall digital health.",
+                        style: TextStyle(
+                          color: _textSecondary,
+                          fontSize: 13,
+                          height: 1.6,
+                        ),
+                      ),
+                      SizedBox(height: 12),
+                      Text(
+                        "© 2024 ScreeBit. All rights reserved.",
+                        style: TextStyle(color: _textSecondary, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(height: 20),
+                Text(
+                  "Features",
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                SizedBox(height: 12),
+                _buildFeatureItem(Icons.smartphone_rounded, "Screen Time Tracking",
+                    "Monitor your daily app usage"),
+                _buildFeatureItem(Icons.track_changes_rounded, "Focus Mode",
+                    "Stay focused with distraction control"),
+                _buildFeatureItem(Icons.bedtime_outlined, "Sleep Analytics",
+                    "Track your device usage impact on sleep"),
+                _buildFeatureItem(Icons.people_outline_rounded, "Family Controls",
+                    "Monitor your loved ones' digital wellness"),
+                SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _accentCyan,
+                    minimumSize: Size.fromHeight(48),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  child: Text(
+                    "Close",
+                    style: TextStyle(
+                      color: _bgDarkest,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
 
   Widget _buildFeatureItem(IconData icon, String title, String description) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Icon(icon, color: accentCyan, size: 18),
-          const SizedBox(width: 10),
+          Icon(icon, color: _accentCyan, size: 20),
+          SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
                   title,
-                  style: const TextStyle(
-                    color: textPrimary,
-                    fontSize: 12,
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 Text(
                   description,
-                  style: const TextStyle(
-                    color: textSecondary,
+                  style: TextStyle(
+                    color: _textSecondary,
                     fontSize: 11,
                   ),
                   maxLines: 1,
@@ -428,114 +1041,140 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   void _showHelpDialog() {
-    showDialog(
+    showModalBottomSheet(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
-          "Help & Support",
-          style: TextStyle(
-            color: textPrimary,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        decoration: BoxDecoration(
+          color: _bgLighter,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildFAQItem(
-                "How do I enable Usage Access?",
-                "Go to Settings → Apps → Special App Access → Usage Access, then enable it for NeuroTrack.",
-              ),
-              _buildFAQItem(
-                "Why isn't my data syncing?",
-                "Ensure you're logged in and have an active internet connection. Check Firebase connectivity in settings.",
-              ),
-              _buildFAQItem(
-                "How is Focus Time calculated?",
-                "Focus Time is the duration when you're using productivity apps and not on social media or games.",
-              ),
-              _buildFAQItem(
-                "Can I sync data across devices?",
-                "Yes, your data is automatically synced to the cloud when you're logged in.",
-              ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: accentCyan.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: accentCyan.withOpacity(0.3)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.mail_outline_rounded,
-                        color: accentCyan, size: 18),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Text(
-                            "Contact Support",
-                            style: TextStyle(
-                              color: textPrimary,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const Text(
-                            "support@neurotrack.com",
-                            style: TextStyle(
-                              color: accentCyan,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ],
-                      ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 20,
+              bottom: 20 + _safeBottomInset(ctx),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _cardBorder,
+                      borderRadius: BorderRadius.circular(2),
                     ),
-                  ],
+                    margin: EdgeInsets.only(bottom: 16),
+                  ),
                 ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              "Done",
-              style: TextStyle(color: accentCyan, fontWeight: FontWeight.w600),
+                Text(
+                  "Help & Support",
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                SizedBox(height: 16),
+                _buildFAQItem(
+                  "How do I enable Usage Access?",
+                  "Go to Settings → Apps → Special App Access → Usage Access, then enable it for ScreeBit.",
+                ),
+                _buildFAQItem(
+                  "Why isn't my data syncing?",
+                  "Ensure you're logged in and have an active internet connection.",
+                ),
+                _buildFAQItem(
+                  "How is Focus Time calculated?",
+                  "Focus Time is when you're using productivity apps and not on social media or games.",
+                ),
+                _buildFAQItem(
+                  "Can I sync data across devices?",
+                  "Yes, your data is automatically synced when you're logged in.",
+                ),
+                SizedBox(height: 16),
+                Container(
+                  padding: EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: _accentCyan.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _accentCyan.withOpacity(0.3)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.mail_outline_rounded, color: _accentCyan, size: 20),
+                      SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              "Contact Support",
+                              style: TextStyle(
+                                color: _textPrimary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              "support@screebit.com",
+                              style: TextStyle(color: _accentCyan, fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _accentCyan,
+                    minimumSize: Size.fromHeight(48),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  child: Text(
+                    "Done",
+                    style: TextStyle(color: _bgDarkest, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildFAQItem(String question, String answer) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: EdgeInsets.only(bottom: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             question,
-            style: const TextStyle(
-              color: accentCyan,
+            style: TextStyle(
+              color: _accentCyan,
               fontSize: 12,
               fontWeight: FontWeight.w600,
             ),
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: 6),
           Text(
             answer,
-            style: const TextStyle(
-              color: textSecondary,
+            style: TextStyle(
+              color: _textSecondary,
               fontSize: 11,
               height: 1.5,
             ),
@@ -545,308 +1184,128 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  // ✅ IMPROVED: Change password with Firebase Authentication
-  void _showChangePasswordDialog() {
-    final currentPasswordController = TextEditingController();
-    final newPasswordController = TextEditingController();
-    final confirmPasswordController = TextEditingController();
-    bool _obscureCurrentPassword = true;
-    bool _obscureNewPassword = true;
-    bool _obscureConfirmPassword = true;
-
-    showDialog(
+  void _showPrivacyPolicyDialog() {
+    showModalBottomSheet(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          backgroundColor: bgLighter,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text(
-            "Change Password",
-            style: TextStyle(
-              color: textPrimary,
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        decoration: BoxDecoration(
+          color: _bgLighter,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 20,
+              bottom: 20 + _safeBottomInset(ctx),
             ),
-          ),
-          content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(
-                  controller: currentPasswordController,
-                  obscureText: _obscureCurrentPassword,
-                  style: const TextStyle(color: textPrimary),
-                  decoration: InputDecoration(
-                    labelText: "Current Password",
-                    labelStyle: const TextStyle(color: textSecondary),
-                    filled: true,
-                    fillColor: bgDarkest,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _cardBorder,
+                      borderRadius: BorderRadius.circular(2),
                     ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: accentCyan),
-                    ),
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        _obscureCurrentPassword
-                            ? Icons.visibility_off_rounded
-                            : Icons.visibility_rounded,
-                        color: textSecondary,
-                      ),
-                      onPressed: () => setDialogState(() =>
-                      _obscureCurrentPassword = !_obscureCurrentPassword),
-                    ),
+                    margin: EdgeInsets.only(bottom: 16),
                   ),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: newPasswordController,
-                  obscureText: _obscureNewPassword,
-                  style: const TextStyle(color: textPrimary),
-                  decoration: InputDecoration(
-                    labelText: "New Password",
-                    labelStyle: const TextStyle(color: textSecondary),
-                    filled: true,
-                    fillColor: bgDarkest,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: accentCyan),
-                    ),
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        _obscureNewPassword
-                            ? Icons.visibility_off_rounded
-                            : Icons.visibility_rounded,
-                        color: textSecondary,
-                      ),
-                      onPressed: () => setDialogState(
-                              () => _obscureNewPassword = !_obscureNewPassword),
-                    ),
+                Text(
+                  "Privacy Policy",
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: confirmPasswordController,
-                  obscureText: _obscureConfirmPassword,
-                  style: const TextStyle(color: textPrimary),
-                  decoration: InputDecoration(
-                    labelText: "Confirm Password",
-                    labelStyle: const TextStyle(color: textSecondary),
-                    filled: true,
-                    fillColor: bgDarkest,
-                    border: OutlineInputBorder(
+                SizedBox(height: 16),
+                _buildPrivacySection(
+                  "Data Collection",
+                  "We collect usage data to provide personalized insights. This includes app names, duration, and timestamps.",
+                ),
+                _buildPrivacySection(
+                  "Data Storage",
+                  "Your data is securely stored on Firebase servers and encrypted at rest.",
+                ),
+                _buildPrivacySection(
+                  "Data Sharing",
+                  "We do not share your personal data with third parties without your consent.",
+                ),
+                _buildPrivacySection(
+                  "Data Retention",
+                  "You can delete your data at any time from your account settings.",
+                ),
+                _buildPrivacySection(
+                  "Security",
+                  "We implement industry-standard security measures to protect your information.",
+                ),
+                _buildPrivacySection(
+                  "User Rights",
+                  "You have the right to access, modify, or delete your personal data.",
+                ),
+                SizedBox(height: 16),
+                Container(
+                  padding: EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: _accentCyan.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _accentCyan.withOpacity(0.3)),
+                  ),
+                  child: Text(
+                    "Last updated: January 2024",
+                    style: TextStyle(color: _textSecondary, fontSize: 11),
+                  ),
+                ),
+                SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _accentCyan,
+                    minimumSize: Size.fromHeight(48),
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
                     ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: cardBorder),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: accentCyan),
-                    ),
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        _obscureConfirmPassword
-                            ? Icons.visibility_off_rounded
-                            : Icons.visibility_rounded,
-                        color: textSecondary,
-                      ),
-                      onPressed: () => setDialogState(() =>
-                      _obscureConfirmPassword = !_obscureConfirmPassword),
-                    ),
+                  ),
+                  child: Text(
+                    "Accept",
+                    style: TextStyle(color: _bgDarkest, fontWeight: FontWeight.w600),
                   ),
                 ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text(
-                "Cancel",
-                style: TextStyle(
-                  color: accentCyan,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                // Validation
-                if (newPasswordController.text !=
-                    confirmPasswordController.text) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Passwords do not match"),
-                      duration: Duration(seconds: 2),
-                    ),
-                  );
-                  return;
-                }
-                if (newPasswordController.text.length < 6) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Password must be at least 6 characters"),
-                      duration: Duration(seconds: 2),
-                    ),
-                  );
-                  return;
-                }
-
-                // ✅ Update password with Firebase
-                try {
-                  final user = FirebaseAuth.instance.currentUser;
-                  if (user == null) throw Exception("User not logged in");
-
-                  // Re-authenticate user with current password
-                  final credential = EmailAuthProvider.credential(
-                    email: _userEmail,
-                    password: currentPasswordController.text,
-                  );
-                  await user.reauthenticateWithCredential(credential);
-
-                  // Update password
-                  await user.updatePassword(newPasswordController.text);
-
-                  if (mounted) {
-                    Navigator.pop(ctx);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text("Password changed successfully"),
-                        duration: Duration(seconds: 2),
-                      ),
-                    );
-                  }
-                } on FirebaseAuthException catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text("Error: ${e.message}"),
-                        duration: const Duration(seconds: 3),
-                      ),
-                    );
-                  }
-                }
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: accentCyan,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Text(
-                "Update",
-                style: TextStyle(
-                  color: bgDarkest,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
         ),
-      ),
-    );
-  }
-
-  void _showPrivacyPolicyDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
-          "Privacy Policy",
-          style: TextStyle(
-            color: textPrimary,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildPrivacySection("Data Collection",
-                  "We collect usage data to provide you with personalized insights. This includes app names, duration, and timestamps."),
-              _buildPrivacySection("Data Storage",
-                  "Your data is securely stored on Firebase servers and is encrypted at rest."),
-              _buildPrivacySection("Data Sharing",
-                  "We do not share your personal data with third parties without your consent."),
-              _buildPrivacySection("Data Retention",
-                  "You can delete your data at any time from your account settings."),
-              _buildPrivacySection("Security",
-                  "We implement industry-standard security measures to protect your information."),
-              _buildPrivacySection("User Rights",
-                  "You have the right to access, modify, or delete your personal data."),
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: accentCyan.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: accentCyan.withOpacity(0.3)),
-                ),
-                child: const Text(
-                  "Last updated: January 2024",
-                  style: TextStyle(
-                    color: textSecondary,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              "Accept",
-              style: TextStyle(color: accentCyan, fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
       ),
     );
   }
 
   Widget _buildPrivacySection(String title, String content) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: EdgeInsets.only(bottom: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             title,
-            style: const TextStyle(
-              color: textPrimary,
+            style: TextStyle(
+              color: _textPrimary,
               fontSize: 13,
               fontWeight: FontWeight.w700,
             ),
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: 6),
           Text(
             content,
-            style: const TextStyle(
-              color: textSecondary,
+            style: TextStyle(
+              color: _textSecondary,
               fontSize: 12,
               height: 1.5,
             ),
@@ -856,14 +1315,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  // ✅ IMPROVED: Delete account with Firebase cleanup
+  // ✨ UPDATED: Delete account with password verification
   Future<void> _deleteAccount() async {
+    // ← NEW: Show password dialog first
+    final passwordVerified = await _showDeleteAccountPasswordDialog();
+    if (!passwordVerified) return; // User cancelled or wrong password
+
+    // ← OLD: Show confirmation (unchanged)
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
+        backgroundColor: _bgLighter,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
+        title: Text(
           "Delete Account",
           style: TextStyle(
             color: Colors.redAccent,
@@ -871,23 +1335,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
             fontWeight: FontWeight.w700,
           ),
         ),
-        content: const Column(
+        content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
               "This action is permanent and cannot be undone.",
-              style: TextStyle(
-                color: textPrimary,
-                fontSize: 14,
-                height: 1.6,
-              ),
+              style: TextStyle(color: _textPrimary, fontSize: 14, height: 1.6),
             ),
             SizedBox(height: 12),
             Text(
               "Deleting your account will:",
               style: TextStyle(
-                color: textPrimary,
+                color: _textPrimary,
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
               ),
@@ -895,39 +1355,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
             SizedBox(height: 8),
             Text(
               "• Remove all your usage data\n• Cancel any active subscriptions\n• Close your account permanently",
-              style: TextStyle(
-                color: textSecondary,
-                fontSize: 12,
-                height: 1.8,
-              ),
+              style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.8),
             ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text(
+            child: Text(
               "Cancel",
-              style: TextStyle(
-                color: accentCyan,
-                fontWeight: FontWeight.w600,
-              ),
+              style: TextStyle(color: _accentCyan, fontWeight: FontWeight.w600),
             ),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.redAccent,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
-            child: const Text(
+            child: Text(
               "Delete Account",
-              style: TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w600,
-              ),
+              style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
             ),
           ),
         ],
@@ -939,7 +1387,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
     setState(() => _isLoading = true);
 
     try {
-      final user = FirebaseAuth.instance.currentUser;
+      if (_userEmail.isEmpty) {
+        _showErrorSnack("User email not found");
+        return;
+      }
+
       final db = FirebaseFirestore.instance;
       final storage = FirebaseStorage.instance;
 
@@ -947,20 +1399,35 @@ class _ProfileScreenState extends State<ProfileScreen> {
       await db.collection('users').doc(_userEmail).delete();
 
       // Delete all reports
-      final reportsRef = db.collection('reports').doc(_userEmail);
-      final daysCollection = await reportsRef.collection('days').get();
-      for (var doc in daysCollection.docs) {
-        await doc.reference.delete();
-      }
-      await reportsRef.delete();
-
-      // Delete profile image from Storage
       try {
-        await storage.ref('profile_images/$_userEmail/avatar.png').delete();
+        final reportsRef = db.collection('reports').doc(_userEmail);
+        final daysCollection = await reportsRef.collection('days').get();
+        for (var doc in daysCollection.docs) {
+          await doc.reference.delete();
+        }
+        await reportsRef.delete();
       } catch (_) {}
 
-      // Delete Firebase Auth account
-      await user?.delete();
+      // Delete local profile image (primary)
+      try {
+        final directory = await getApplicationDocumentsDirectory();
+        final imageFile = File('${directory.path}/profile_image_${_userEmail.hashCode}.png');
+        if (await imageFile.exists()) {
+          await imageFile.delete();
+          debugPrint('✅ Local profile image deleted');
+        }
+      } catch (e) {
+        debugPrint('⚠️ Error deleting local profile image: $e');
+      }
+
+      // Delete profile image from Firebase Storage (async, don't block)
+      try {
+        final sanitizedEmail = _userEmail.replaceAll('@', '_').replaceAll('.', '_');
+        await storage.ref('profile_images/$sanitizedEmail/avatar.png').delete();
+        debugPrint('✅ Firebase profile image deleted');
+      } catch (e) {
+        debugPrint('ℹ️ Firebase image doesn\'t exist or already deleted: $e');
+      }
 
       // Clear local storage
       final prefs = await SharedPreferences.getInstance();
@@ -968,50 +1435,54 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
       if (mounted) {
         Navigator.of(context).pushAndRemoveUntil(
-          MaterialPageRoute(builder: (_) => const LoginScreen()),
+          MaterialPageRoute(builder: (_) => LoginScreen()),
               (route) => false,
         );
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Account deleted successfully"),
-            duration: Duration(seconds: 2),
-          ),
-        );
-      }
-    } on FirebaseAuthException catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Auth Error: ${e.message}")),
-        );
+        _showSuccessSnack("Account deleted successfully");
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Error deleting account: $e")),
-        );
-      }
+      _showErrorSnack("Error deleting account: $e");
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
+  void _showErrorSnack(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Colors.redAccent,
+        duration: Duration(seconds: 3),
+      ),
+    );
+  }
+
+  void _showSuccessSnack(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: _accentCyan,
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: bgDarkest,
+      backgroundColor: _bgDarkest,
       extendBodyBehindAppBar: true,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_rounded, color: textPrimary),
+          icon: Icon(Icons.arrow_back_ios_rounded, color: _textPrimary),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
+        title: Text(
           "Profile Settings",
           style: TextStyle(
-            color: textPrimary,
+            color: _textPrimary,
             fontSize: 18,
             fontWeight: FontWeight.w600,
           ),
@@ -1019,21 +1490,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
         centerTitle: true,
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [bgDarkest, bgLighter, bgDarkest],
+            colors: [_bgDarkest, _bgLighter, _bgDarkest],
           ),
         ),
         child: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                // ── Profile Header ────────────────────────────────────────
-                const SizedBox(height: 20),
+                SizedBox(height: 20),
                 GestureDetector(
                   onTap: _isLoading ? null : _changeProfileImage,
                   child: Stack(
@@ -1044,16 +1514,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         height: 100,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          gradient: const LinearGradient(
-                            colors: [accentCyan, Color(0xFF00A8CC)],
+                          gradient: LinearGradient(
+                            colors: [_accentCyan, Color(0xFF00A8CC)],
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
                           ),
                           boxShadow: [
                             BoxShadow(
-                              color: accentCyan.withOpacity(0.3),
+                              color: _accentCyan.withOpacity(0.3),
                               blurRadius: 20,
-                              offset: const Offset(0, 5),
+                              offset: Offset(0, 5),
                             )
                           ],
                         ),
@@ -1068,8 +1538,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             : Center(
                           child: Text(
                             _getInitials(_userName),
-                            style: const TextStyle(
-                              color: bgDarkest,
+                            style: TextStyle(
+                              color: _bgDarkest,
                               fontSize: 40,
                               fontWeight: FontWeight.w700,
                             ),
@@ -1082,20 +1552,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           height: 36,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: accentCyan,
+                            color: _accentCyan,
                             boxShadow: [
                               BoxShadow(
-                                color: accentCyan.withOpacity(0.4),
+                                color: _accentCyan.withOpacity(0.4),
                                 blurRadius: 10,
                               )
                             ],
                           ),
-                          child: const Center(
+                          child: Center(
                             child: SizedBox(
                               width: 20,
                               height: 20,
                               child: CircularProgressIndicator(
-                                color: bgDarkest,
+                                color: _bgDarkest,
                                 strokeWidth: 2,
                               ),
                             ),
@@ -1107,102 +1577,94 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           height: 36,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: accentCyan,
+                            color: _accentCyan,
                             boxShadow: [
                               BoxShadow(
-                                color: accentCyan.withOpacity(0.4),
+                                color: _accentCyan.withOpacity(0.4),
                                 blurRadius: 10,
                               )
                             ],
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.camera_alt_rounded,
-                            color: bgDarkest,
+                            color: _bgDarkest,
                             size: 16,
                           ),
                         ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 16),
+                SizedBox(height: 16),
                 Text(
                   _userName,
-                  style: const TextStyle(
-                    color: textPrimary,
+                  style: TextStyle(
+                    color: _textPrimary,
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                const SizedBox(height: 4),
+                SizedBox(height: 4),
                 Text(
                   _userEmail,
-                  style: const TextStyle(
-                    color: textSecondary,
+                  style: TextStyle(
+                    color: _textSecondary,
                     fontSize: 13,
                   ),
                 ),
-                const SizedBox(height: 32),
-
-                // ── Settings Options ──────────────────────────────────────
+                SizedBox(height: 32),
                 _buildSettingsSection("Account", [
                   _buildSettingsItem(
                     icon: Icons.person_outline_rounded,
                     title: "Personal Information",
                     subtitle: "Update your profile details",
-                    onTap: () => _showPersonalInfoDialog(),
+                    onTap: _showPersonalInfoDialog,
                   ),
                   _buildSettingsItem(
                     icon: Icons.lock_outline_rounded,
                     title: "Change Password",
                     subtitle: "Update your account password",
-                    onTap: () => _showChangePasswordDialog(),
+                    onTap: _showChangePasswordDialog,
                   ),
                 ]),
-                const SizedBox(height: 20),
-
+                SizedBox(height: 20),
                 _buildSettingsSection("About & Help", [
                   _buildSettingsItem(
                     icon: Icons.info_outline_rounded,
-                    title: "About NeuroTrack",
+                    title: "About ScreeBit",
                     subtitle: "Learn about this app",
-                    onTap: () => _showAboutDialog(),
+                    onTap: _showAboutDialog,
                   ),
                   _buildSettingsItem(
                     icon: Icons.help_outline_rounded,
                     title: "Help & Support",
                     subtitle: "Get help and answers",
-                    onTap: () => _showHelpDialog(),
+                    onTap: _showHelpDialog,
                   ),
                   _buildSettingsItem(
                     icon: Icons.privacy_tip_outlined,
                     title: "Privacy Policy",
                     subtitle: "Read our privacy terms",
-                    onTap: () => _showPrivacyPolicyDialog(),
+                    onTap: _showPrivacyPolicyDialog,
                   ),
                 ]),
-                const SizedBox(height: 20),
-
+                SizedBox(height: 20),
                 _buildSettingsSection("Preferences", [
                   _buildSettingsToggle(
                     icon: Icons.dark_mode_outlined,
-                    title: "Dark Theme",
-                    subtitle: "Use dark theme by default",
-                    value: _isDarkTheme,
+                    title: Theme.of(context).brightness == Brightness.dark ? "Dark Theme" : "Light Theme",
+                    subtitle: Theme.of(context).brightness == Brightness.dark
+                        ? "Using dark theme"
+                        : "Using light theme",
+                    value: Theme.of(context).brightness == Brightness.dark,
                     onChanged: (value) {
-                      setState(() => _isDarkTheme = value);
-                      _saveProfileData();
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(value ? "Dark theme enabled" : "Light theme enabled"),
-                          duration: const Duration(seconds: 2),
-                        ),
+                      ThemeNotifier().setTheme(value);
+                      _showSuccessSnack(
+                        value ? "Dark theme enabled" : "Light theme enabled",
                       );
                     },
                   ),
                 ]),
-                const SizedBox(height: 20),
-
-                // ── Danger Zone ───────────────────────────────────────────
+                SizedBox(height: 20),
                 _buildSettingsSection("Danger Zone", [
                   _buildSettingsItem(
                     icon: Icons.delete_outline_rounded,
@@ -1212,8 +1674,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     onTap: _isLoading ? () {} : _deleteAccount,
                   ),
                 ]),
-
-                const SizedBox(height: 40),
+                SizedBox(height: 40),
               ],
             ),
           ),
@@ -1228,24 +1689,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
       children: [
         Text(
           title,
-          style: const TextStyle(
-            color: textPrimary,
+          style: TextStyle(
+            color: _textPrimary,
             fontSize: 14,
             fontWeight: FontWeight.w700,
             letterSpacing: 0.5,
           ),
         ),
-        const SizedBox(height: 12),
+        SizedBox(height: 12),
         Container(
           decoration: BoxDecoration(
-            color: cardBackground,
+            color: _cardBackground,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: cardBorder),
+            border: Border.all(color: _cardBorder),
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withOpacity(0.2),
                 blurRadius: 10,
-                offset: const Offset(0, 3),
+                offset: Offset(0, 3),
               )
             ],
           ),
@@ -1260,19 +1721,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required String title,
     required String subtitle,
     required VoidCallback onTap,
-    Color textColor = textPrimary,
+    Color? textColor,
   }) {
     return GestureDetector(
       onTap: _isLoading ? null : onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(
           border: Border(
-            bottom: BorderSide(
-              color: cardBorder,
-              width: 0.5,
-            ),
+            bottom: BorderSide(color: _cardBorder, width: 0.5),
           ),
         ),
         child: Row(
@@ -1281,12 +1739,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
               width: 40,
               height: 40,
               decoration: BoxDecoration(
-                color: accentCyan.withOpacity(0.1),
+                color: _accentCyan.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(icon, color: accentCyan, size: 20),
+              child: Icon(icon, color: _accentCyan, size: 20),
             ),
-            const SizedBox(width: 14),
+            SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1295,16 +1753,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   Text(
                     title,
                     style: TextStyle(
-                      color: textColor,
+                      color: textColor ?? _textPrimary,
                       fontSize: 14,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   Text(
                     subtitle,
-                    style: const TextStyle(
-                      color: textSecondary,
+                    style: TextStyle(
+                      color: _textSecondary,
                       fontSize: 12,
                     ),
                   ),
@@ -1313,7 +1771,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             Icon(
               Icons.arrow_forward_ios_rounded,
-              color: textSecondary,
+              color: _textSecondary,
               size: 16,
             ),
           ],
@@ -1330,19 +1788,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required ValueChanged<bool> onChanged,
   }) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Row(
         children: [
           Container(
             width: 40,
             height: 40,
             decoration: BoxDecoration(
-              color: accentCyan.withOpacity(0.1),
+              color: _accentCyan.withOpacity(0.1),
               borderRadius: BorderRadius.circular(12),
             ),
-            child: Icon(icon, color: accentCyan, size: 20),
+            child: Icon(icon, color: _accentCyan, size: 20),
           ),
-          const SizedBox(width: 14),
+          SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1350,17 +1808,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
               children: [
                 Text(
                   title,
-                  style: const TextStyle(
-                    color: textPrimary,
+                  style: TextStyle(
+                    color: _textPrimary,
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 4),
+                SizedBox(height: 4),
                 Text(
                   subtitle,
-                  style: const TextStyle(
-                    color: textSecondary,
+                  style: TextStyle(
+                    color: _textSecondary,
                     fontSize: 12,
                   ),
                 ),
@@ -1372,10 +1830,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
             child: Switch(
               value: value,
               onChanged: onChanged,
-              activeColor: accentCyan,
-              activeTrackColor: accentCyan.withOpacity(0.2),
-              inactiveThumbColor: textSecondary,
-              inactiveTrackColor: cardBorder.withOpacity(0.5),
+              activeColor: _accentCyan,
+              activeTrackColor: _accentCyan.withOpacity(0.2),
+              inactiveThumbColor: _textSecondary,
+              inactiveTrackColor: _cardBorder.withOpacity(0.5),
             ),
           ),
         ],

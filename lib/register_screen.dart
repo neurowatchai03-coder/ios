@@ -1,33 +1,25 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
-import 'otp_screen.dart';
 import 'login_screen.dart';
+import 'otp_screen.dart';
 import 'services/email_service.dart';
+import 'main.dart' show notifyUserLoggedIn;
+import 'theme_manager.dart';
 
 ////////////////////////////////////////////////////////////
-/// REGISTER SCREEN (UPDATED — recolored to match LovedOnesTab theme)
-/// - Password now requires special characters
-/// - Validation messages hidden when field becomes valid
-/// - Full Name, Email, Password, Confirm Password form
-/// - On submit → writes a pending record to Firestore and
-///   navigates to OtpScreen for email verification.
-///
-/// Password rules: min 8 chars, letters & digits & special chars
+/// REGISTER SCREEN (MERGED & UPDATED)
+/// - Theme-aware colors (Light/Dark)
+/// - Dynamic logo based on theme
+/// - Password requires special characters, letters & numbers
+/// - Live validation messages
+/// - Navigates to OtpScreen for email verification
 ////////////////////////////////////////////////////////////
 
 // ─────────────────────────────────────────────────────────────────────────────
-// THEME CONSTANTS (matching ContentAnalysisTab / LovedOnesTab)
-// ─────────────────────────────────────────────────────────────────────────────
-const Color _bgDarkest = Color(0xFF040B16);
-const Color _bgLighter = Color(0xFF0F203C);
-const Color _accentCyan = Color(0xFF00D4FF);
-const Color _accentPurple = Color(0xFF9D4EDD);
-const Color _textPrimary = Colors.white;
-const Color _textSecondary = Color(0xFF8E9EBB);
-final Color _cardBg = const Color(0xFF132A4A).withOpacity(0.5);
-const Color _cardBorder = Color(0xFF1E3D6B);
-
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({super.key});
 
@@ -36,6 +28,52 @@ class RegisterScreen extends StatefulWidget {
 }
 
 class _RegisterScreenState extends State<RegisterScreen> {
+  // ── THEME COLORS ──────────────────────────────────────────────────────────
+  Color get _bgDarkest =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgDarkest
+          : AppTheme.lightBgDarkest;
+
+  Color get _bgLighter =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgLighter
+          : AppTheme.lightBgLighter;
+
+  Color get _accentCyan =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkAccentCyan
+          : AppTheme.lightAccentCyan;
+
+  Color get _accentPurple =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF9D4EDD)
+          : const Color(0xFF7B2CBF);
+
+  Color get _textPrimary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextPrimary
+          : AppTheme.lightTextPrimary;
+
+  Color get _textSecondary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextSecondary
+          : AppTheme.lightTextSecondary;
+
+  Color get _cardBg =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBackground
+          : AppTheme.lightCardBackground;
+
+  Color get _cardBorder =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBorder
+          : AppTheme.lightCardBorder;
+
+  String get _logoAsset =>
+      Theme.of(context).brightness == Brightness.dark
+          ? 'assets/logo.png'
+          : 'assets/logo_black.png';
+
   // ── Controllers ───────────────────────────────────────────────────────────
   final _nameCtrl     = TextEditingController();
   final _emailCtrl    = TextEditingController();
@@ -66,15 +104,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
   // ── Helpers ───────────────────────────────────────────────────────────────
 
   bool _isValidEmail(String s) =>
-      RegExp(r'^[\w\.\-]+@[\w\.\-]+\.\w{2,}$').hasMatch(s);
+      RegExp(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+          .hasMatch(s);
 
   bool _isValidPassword(String s) {
     if (s.length < 8) return false;
     // Must have letters, digits, AND special characters
     if (!RegExp(r'[a-zA-Z]').hasMatch(s)) return false;
     if (!RegExp(r'[0-9]').hasMatch(s)) return false;
-
-    // FIXED: using triple quotes r'''...''' to allow internal quotes
+    // Special character check
     if (!RegExp(r'''[!@#$%^&*()_+\-=\[\]{};:'",.<>?/\\|`~]''').hasMatch(s)) return false;
 
     return true;
@@ -87,7 +125,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_nameValid != isValid) {
       setState(() { _nameValid = isValid; });
     }
-    // Clear error if name becomes valid
     if (isValid && _error.contains("full name")) {
       setState(() { _error = ""; });
     }
@@ -98,7 +135,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_emailValid != isValid) {
       setState(() { _emailValid = isValid; });
     }
-    // Clear error if email becomes valid
     if (isValid && _error.contains("email")) {
       setState(() { _error = ""; });
     }
@@ -109,11 +145,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_passwordValid != isValid) {
       setState(() { _passwordValid = isValid; });
     }
-    // Clear error if password becomes valid
     if (isValid && _error.contains("Password must")) {
       setState(() { _error = ""; });
     }
-    // Re-validate confirm password if it has content
     if (_confirmCtrl.text.isNotEmpty) {
       _validateConfirm();
     }
@@ -125,7 +159,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_confirmValid != match) {
       setState(() { _confirmValid = match; });
     }
-    // Clear error if passwords match
     if (match && _error.contains("do not match")) {
       setState(() { _error = ""; });
     }
@@ -179,10 +212,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
       }
 
       // Generate 6-digit OTP
-      final otp = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000))
-          .toString();
+      final otp = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000)).toString();
 
-      // Save user record (keep any existing unverified record — just overwrite)
+      // Save user record (overwrite unverified records)
       await FirebaseFirestore.instance.collection("users").doc(email).set({
         "name":         name,
         "email":        email,
@@ -204,13 +236,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (!mounted) return;
 
       if (!sent) {
-        // User record is kept — navigate to OTP screen so they can resend
         setState(() {
           _error = "Could not send email. Use Resend on the next screen.";
         });
       }
 
-      // Always go to OTP screen — user can resend from there
+      // Navigate to OTP screen for verification
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(
           builder: (_) => OtpScreen(email: email, name: name),
@@ -230,7 +261,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   InputDecoration _dec(String label, IconData icon, {Widget? suffix}) =>
       InputDecoration(
         labelText:      label,
-        labelStyle:     const TextStyle(color: _textSecondary),
+        labelStyle:     TextStyle(color: _textSecondary),
         prefixIcon:     Icon(icon, color: _accentCyan, size: 20),
         suffixIcon:     suffix,
         filled:         true,
@@ -238,11 +269,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
         contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: _cardBorder),
+          borderSide: BorderSide(color: _cardBorder),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: _accentCyan, width: 1.5),
+          borderSide: BorderSide(color: _accentCyan, width: 1.5),
         ),
       );
 
@@ -272,11 +303,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 // ── Logo ───────────────────────────────────────────────────
                 Center(
                   child: Image.asset(
-                    'assets/logo.png',
+                    _logoAsset,
                     height: 200,
                     width: 500,
-                    fit: BoxFit.fill,
-                    errorBuilder: (_, __, ___) => const Icon(
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => Icon(
                       Icons.security_rounded,
                       size: 100,
                       color: _accentCyan,
@@ -285,7 +316,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 ),
 
                 // ── Heading ────────────────────────────────────────────────
-                const Text(
+                Text(
                   "Create Account",
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -296,7 +327,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   "Fill in your details to get started",
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 13, color: _textSecondary),
@@ -306,7 +337,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 // ── Full Name ──────────────────────────────────────────────
                 TextField(
                   controller: _nameCtrl,
-                  style: const TextStyle(color: _textPrimary),
+                  style: TextStyle(color: _textPrimary),
                   textCapitalization: TextCapitalization.words,
                   onChanged: (_) => _validateName(),
                   decoration: _dec("Full Name", Icons.person_outline_rounded),
@@ -317,7 +348,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 TextField(
                   controller: _emailCtrl,
                   keyboardType: TextInputType.emailAddress,
-                  style: const TextStyle(color: _textPrimary),
+                  style: TextStyle(color: _textPrimary),
                   onChanged: (_) => _validateEmail(),
                   decoration: _dec("Email Address", Icons.email_outlined),
                 ),
@@ -327,7 +358,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 TextField(
                   controller: _passwordCtrl,
                   obscureText: _obscurePass,
-                  style: const TextStyle(color: _textPrimary),
+                  style: TextStyle(color: _textPrimary),
                   onChanged: (_) => _validatePassword(),
                   decoration: _dec(
                     "Password",
@@ -354,7 +385,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 TextField(
                   controller: _confirmCtrl,
                   obscureText: _obscureConfirm,
-                  style: const TextStyle(color: _textPrimary),
+                  style: TextStyle(color: _textPrimary),
                   onChanged: (_) => _validateConfirm(),
                   onSubmitted: (_) => _register(),
                   decoration: _dec(
@@ -375,8 +406,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     child: Text(
                       _error,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          color: Colors.redAccent, fontSize: 13),
+                      style: const TextStyle(color: Colors.redAccent, fontSize: 13),
                     ),
                   ),
 
@@ -388,8 +418,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     style: ElevatedButton.styleFrom(
                       backgroundColor: _accentCyan,
                       foregroundColor: _bgDarkest,
-                      disabledBackgroundColor:
-                      _accentCyan.withOpacity(0.4),
+                      disabledBackgroundColor: _accentCyan.withOpacity(0.4),
                       shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12)),
                       elevation: 0,
@@ -414,19 +443,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const Text(
+                    Text(
                       "Already have an account?  ",
                       style: TextStyle(color: _textSecondary, fontSize: 13),
                     ),
                     GestureDetector(
                       onTap: () => Navigator.of(context).pushReplacement(
-                        MaterialPageRoute(
-                            builder: (_) => const LoginScreen()),
+                        MaterialPageRoute(builder: (_) => const LoginScreen()),
                       ),
-                      child: const Text(
+                      child: Text(
                         "Sign In",
                         style: TextStyle(
-                          color: _accentPurple,
+                          color: _accentCyan,
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
                         ),

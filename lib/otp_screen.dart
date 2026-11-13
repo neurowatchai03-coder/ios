@@ -4,16 +4,19 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
 import 'services/email_service.dart';
+import 'theme_manager.dart';
 
 ////////////////////////////////////////////////////////////
-/// OTP SCREEN (UPDATED)
+/// OTP SCREEN (UPDATED — Theme-aware colors)
 /// - 10 minute timer for OTP validity
 /// - Same OTP on resend within 10 minutes
 /// - New OTP generated on resend after 10 minutes
 /// - Back button to return to register
 /// - Success screen shown before redirect to login
+/// - UPDATED: Dynamic theme colors (Light/Dark)
 ////////////////////////////////////////////////////////////
 
+// ─────────────────────────────────────────────────────────────────────────────
 class OtpScreen extends StatefulWidget {
   final String email;
   final String name;
@@ -25,6 +28,50 @@ class OtpScreen extends StatefulWidget {
 }
 
 class _OtpScreenState extends State<OtpScreen> {
+  // THEME COLORS
+  // Follow the global Profile theme toggle:
+  // unchecked -> Light theme
+  // checked   -> Dark theme
+  Color get _bgDarkest =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgDarkest
+          : AppTheme.lightBgDarkest;
+
+  Color get _bgLighter =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgLighter
+          : AppTheme.lightBgLighter;
+
+  Color get _accentCyan =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkAccentCyan
+          : AppTheme.lightAccentCyan;
+
+  Color get _accentPurple =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF9D4EDD)
+          : const Color(0xFF7B2CBF);
+
+  Color get _textPrimary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextPrimary
+          : AppTheme.lightTextPrimary;
+
+  Color get _textSecondary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextSecondary
+          : AppTheme.lightTextSecondary;
+
+  Color get _cardBg =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBackground
+          : AppTheme.lightCardBackground;
+
+  Color get _cardBorder =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBorder
+          : AppTheme.lightCardBorder;
+
   // ── Controllers ───────────────────────────────────────────────────────────
   final _otpCtrl = TextEditingController();
 
@@ -288,7 +335,7 @@ class _OtpScreenState extends State<OtpScreen> {
     // Show success screen if verified
     if (_verified) {
       return Scaffold(
-        backgroundColor: const Color(0xFFFFFFFF),
+        backgroundColor: _bgDarkest,
         body: SafeArea(
           child: Center(
             child: Column(
@@ -299,44 +346,51 @@ class _OtpScreenState extends State<OtpScreen> {
                   width: 120,
                   height: 120,
                   decoration: BoxDecoration(
-                    color: const Color(0xFF4CAF50),
+                    color: Colors.greenAccent,
                     borderRadius: BorderRadius.circular(60),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.greenAccent.withOpacity(0.4),
+                        blurRadius: 20,
+                        offset: const Offset(0, 5),
+                      ),
+                    ],
                   ),
-                  child: const Center(
+                  child: Center(
                     child: Icon(
                       Icons.check_rounded,
                       size: 60,
-                      color: Colors.white,
+                      color: _bgDarkest,
                     ),
                   ),
                 ),
                 const SizedBox(height: 28),
 
                 // ── Success message ────────────────────────────────────────
-                const Text(
+                Text(
                   "Email Verified Successfully!",
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.bold,
-                    color: Colors.deepPurple,
+                    color: _textPrimary,
                   ),
                 ),
                 const SizedBox(height: 12),
 
-                const Text(
+                Text(
                   "Your account is all set. Redirecting to login...",
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 14,
-                    color: Colors.grey,
+                    color: _textSecondary,
                   ),
                 ),
                 const SizedBox(height: 28),
 
                 // ── Loading indicator ──────────────────────────────────────
-                const CircularProgressIndicator(
-                  color: Color(0xFF48249A),
+                CircularProgressIndicator(
+                  color: _accentCyan,
                   strokeWidth: 2.5,
                 ),
               ],
@@ -348,181 +402,198 @@ class _OtpScreenState extends State<OtpScreen> {
 
     // Regular OTP verification screen
     return Scaffold(
-      backgroundColor: const Color(0xFFFFFFFF),
+      backgroundColor: _bgDarkest,
       appBar: AppBar(
-        backgroundColor: Colors.white,
+        backgroundColor: _bgDarkest,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: Colors.deepPurple),
+          icon: Icon(Icons.arrow_back_rounded, color: _accentCyan),
           onPressed: () => Navigator.of(context).pop(),
         ),
-        title: const Text(
+        title: Text(
           "Verify Email",
           style: TextStyle(
-            color: Colors.deepPurple,
+            color: _textPrimary,
             fontWeight: FontWeight.w600,
           ),
         ),
         centerTitle: true,
       ),
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [_bgDarkest, _bgLighter.withOpacity(0.3), _bgDarkest],
+          ),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
 
-                // ── Heading ────────────────────────────────────────────────
-                const Text(
-                  "Enter OTP",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.deepPurple,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-                const SizedBox(height: 8),
-
-                Text(
-                  "We sent a code to ${widget.email}",
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13, color: Colors.grey),
-                ),
-                const SizedBox(height: 32),
-
-                // ── OTP Input ──────────────────────────────────────────────
-                TextField(
-                  controller: _otpCtrl,
-                  keyboardType: TextInputType.number,
-                  maxLength: 6,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.black,
-                    fontSize: 28,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 8,
-                  ),
-                  decoration: InputDecoration(
-                    labelText: "OTP",
-                    labelStyle: const TextStyle(color: Colors.grey),
-                    filled: true,
-                    fillColor: const Color(0xFFFFFFFF),
-                    contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: Color(0xFF000000)),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(color: Color(0xFF000000), width: 1.5),
-                    ),
-                    counterText: "",
-                  ),
-                ),
-                const SizedBox(height: 20),
-
-                // ── Timer display ──────────────────────────────────────────
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF5F5F5),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Icons.schedule_rounded, color: Colors.deepPurple, size: 18),
-                      const SizedBox(width: 8),
-                      Text(
-                        _canResend ? "OTP Expired" : "Expires in ${_formatTime(_secondsRemaining)}",
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: _canResend ? Colors.redAccent : Colors.deepPurple,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-
-                // ── Error ──────────────────────────────────────────────────
-                if (_error.isNotEmpty && !_error.contains("successfully"))
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 14),
-                    child: Text(
-                      _error,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          color: Colors.redAccent, fontSize: 13),
-                    ),
-                  ),
-
-                // ── Success message ────────────────────────────────────────
-                if (_error.isNotEmpty && _error.contains("successfully"))
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 14),
-                    child: Text(
-                      _error,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          color: Color(0xFF4CAF50), fontSize: 13),
-                    ),
-                  ),
-
-                // ── Verify button ──────────────────────────────────────────
-                SizedBox(
-                  height: 52,
-                  child: ElevatedButton(
-                    onPressed: _loading ? null : _verifyOtp,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF48249A),
-                      foregroundColor: Colors.white,
-                      disabledBackgroundColor:
-                      const Color(0xFF48249A).withOpacity(0.5),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12)),
-                      elevation: 0,
-                    ),
-                    child: _loading
-                        ? const SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(
-                          color: Colors.white, strokeWidth: 2.5),
-                    )
-                        : const Text(
-                      "Verify OTP",
-                      style: TextStyle(
-                          fontSize: 16, fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-
-                // ── Resend OTP ─────────────────────────────────────────────
-                TextButton(
-                  onPressed: _resending || !_canResend ? null : _resendOtp,
-                  child: Text(
-                    _resending
-                        ? "Sending..."
-                        : (_canResend
-                        ? "Resend OTP"
-                        : "Resend OTP (${_formatTime(_secondsRemaining)})"),
+                  // ── Heading ────────────────────────────────────────────────
+                  Text(
+                    "Enter OTP",
+                    textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: (_canResend && !_resending)
-                          ? const Color(0xFF3A0CA3)
-                          : Colors.grey,
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: _textPrimary,
+                      letterSpacing: 0.3,
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
-              ],
+                  const SizedBox(height: 8),
+
+                  Text(
+                    "We sent a code to ${widget.email}",
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: _textSecondary),
+                  ),
+                  const SizedBox(height: 32),
+
+                  // ── OTP Input ──────────────────────────────────────────────
+                  TextField(
+                    controller: _otpCtrl,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 8,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: "OTP",
+                      labelStyle: TextStyle(color: _textSecondary),
+                      filled: true,
+                      fillColor: _bgLighter.withOpacity(0.5),
+                      contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _cardBorder),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _cardBorder, width: 1),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: _accentCyan, width: 1.5),
+                      ),
+                      counterText: "",
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+
+                  // ── Timer display ──────────────────────────────────────────
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: _cardBorder),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.schedule_rounded,
+                          color: _canResend ? Colors.redAccent : _accentCyan,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _canResend ? "OTP Expired" : "Expires in ${_formatTime(_secondsRemaining)}",
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: _canResend ? Colors.redAccent : _accentCyan,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+
+                  // ── Error ──────────────────────────────────────────────────
+                  if (_error.isNotEmpty && !_error.contains("successfully"))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: Text(
+                        _error,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.redAccent, fontSize: 13),
+                      ),
+                    ),
+
+                  // ── Success message ────────────────────────────────────────
+                  if (_error.isNotEmpty && _error.contains("successfully"))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: Text(
+                        _error,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.greenAccent, fontSize: 13),
+                      ),
+                    ),
+
+                  // ── Verify button ──────────────────────────────────────────
+                  SizedBox(
+                    height: 52,
+                    child: ElevatedButton(
+                      onPressed: _loading ? null : _verifyOtp,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _accentCyan,
+                        foregroundColor: _bgDarkest,
+                        disabledBackgroundColor: _accentCyan.withOpacity(0.5),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                        elevation: 0,
+                      ),
+                      child: _loading
+                          ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                            color: Colors.white, strokeWidth: 2.5),
+                      )
+                          : const Text(
+                        "Verify OTP",
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+
+                  // ── Resend OTP ─────────────────────────────────────────────
+                  TextButton(
+                    onPressed: _resending || !_canResend ? null : _resendOtp,
+                    child: Text(
+                      _resending
+                          ? "Sending..."
+                          : (_canResend
+                          ? "Resend OTP"
+                          : "Resend OTP (${_formatTime(_secondsRemaining)})"),
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: (_canResend && !_resending)
+                            ? _accentCyan
+                            : _textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+              ),
             ),
           ),
         ),

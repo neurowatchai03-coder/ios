@@ -9,26 +9,16 @@ import 'register_screen.dart';
 import 'forgot_password_screen.dart';
 import 'dashboard.dart';
 import 'main.dart' show notifyUserLoggedIn;
+import 'theme_manager.dart';
 
 ////////////////////////////////////////////////////////////
-/// LOGIN SCREEN (UPDATED — recolored to match LovedOnesTab theme)
+/// LOGIN SCREEN
+/// - Centered layout matching registration screen
+/// - Inline field validation for both Email and Password
 /// - Remember Me checkbox to auto-fill email
 /// - Forgot Password link to reset password
 /// - Saves email to SharedPreferences AND file
-///   so Accessibility Service can read it across processes
 ////////////////////////////////////////////////////////////
-
-// ─────────────────────────────────────────────────────────────────────────────
-// THEME CONSTANTS (matching ContentAnalysisTab / LovedOnesTab)
-// ─────────────────────────────────────────────────────────────────────────────
-const Color _bgDarkest = Color(0xFF040B16);
-const Color _bgLighter = Color(0xFF0F203C);
-const Color _accentCyan = Color(0xFF00D4FF);
-const Color _accentPurple = Color(0xFF9D4EDD);
-const Color _textPrimary = Colors.white;
-const Color _textSecondary = Color(0xFF8E9EBB);
-final Color _cardBg = const Color(0xFF132A4A).withOpacity(0.5);
-const Color _cardBorder = Color(0xFF1E3D6B);
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -38,15 +28,54 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
+  // ── Theme Colors ───────────────────────────────────────────────────────────
+  Color get _bgDarkest =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgDarkest
+          : AppTheme.lightBgDarkest;
+
+  Color get _bgLighter =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgLighter
+          : AppTheme.lightBgLighter;
+
+  Color get _accentCyan =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkAccentCyan
+          : AppTheme.lightAccentCyan;
+
+  Color get _textPrimary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextPrimary
+          : AppTheme.lightTextPrimary;
+
+  Color get _textSecondary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextSecondary
+          : AppTheme.lightTextSecondary;
+
+  Color get _cardBg =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBackground
+          : AppTheme.lightCardBackground;
+
+  Color get _cardBorder =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBorder
+          : AppTheme.lightCardBorder;
+
   // ── Controllers ───────────────────────────────────────────────────────────
   final _emailCtrl    = TextEditingController();
   final _passwordCtrl = TextEditingController();
 
   // ── State ─────────────────────────────────────────────────────────────────
-  bool   _obscure = true;
-  bool   _loading = false;
-  bool   _rememberMe = false;
-  String _error   = "";
+  bool _obscure    = true;
+  bool _loading    = false;
+  bool _rememberMe = false;
+
+  // Field-level error validation state
+  String? _emailError;
+  String? _passwordError;
 
   @override
   void initState() {
@@ -61,7 +90,12 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  // ── Load remembered email from SharedPreferences ───────────────────────────
+  // ── Helpers ───────────────────────────────────────────────────────────────
+  bool _isValidEmail(String s) =>
+      RegExp(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+          .hasMatch(s);
+
+  // ── Load Remembered Email ──────────────────────────────────────────────────
   Future<void> _loadRememberedEmail() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -79,7 +113,7 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  // ── Save remembered email ──────────────────────────────────────────────────
+  // ── Save Remembered Email ──────────────────────────────────────────────────
   Future<void> _saveRememberedEmail(String email) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -95,18 +129,41 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  // ── Login ─────────────────────────────────────────────────────────────────
-
+  // ── Login Action ──────────────────────────────────────────────────────────
   Future<void> _login() async {
     final email    = _emailCtrl.text.trim().toLowerCase();
     final password = _passwordCtrl.text.trim();
 
-    if (email.isEmpty || password.isEmpty) {
-      setState(() { _error = "Please enter email and password"; });
+    setState(() {
+      _emailError = null;
+      _passwordError = null;
+    });
+
+    bool hasError = false;
+
+    // Validate email format and empty state
+    if (email.isEmpty) {
+      _emailError = "Please enter your email";
+      hasError = true;
+    } else if (!_isValidEmail(email)) {
+      _emailError = "Enter a valid email address";
+      hasError = true;
+    }
+
+    // Validate password empty state
+    if (password.isEmpty) {
+      _passwordError = "Please enter your password";
+      hasError = true;
+    }
+
+    if (hasError) {
+      setState(() {});
       return;
     }
 
-    setState(() { _loading = true; _error = ""; });
+    setState(() {
+      _loading = true;
+    });
 
     try {
       final doc = await FirebaseFirestore.instance
@@ -116,7 +173,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if (!doc.exists) {
         setState(() {
-          _error   = "No account found for this email";
+          _emailError = "No account found for this email";
           _loading = false;
         });
         return;
@@ -126,23 +183,26 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if ((data["verified"] as bool? ?? false) == false) {
         setState(() {
-          _error   = "Email not verified. Please check your inbox.";
+          _emailError = "Email not verified. Please check your inbox.";
           _loading = false;
         });
         return;
       }
 
       if ((data["password"] as String? ?? "") != password) {
-        setState(() { _error = "Invalid password"; _loading = false; });
+        setState(() {
+          _passwordError = "Invalid password";
+          _loading = false;
+        });
         return;
       }
 
       final name = data["name"] as String? ?? email;
 
-      // ✅ Save remembered email if checkbox is ticked
+      // Save remembered email if selected
       await _saveRememberedEmail(email);
 
-      // ✅ Save to SharedPreferences
+      // Save user session
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString("flutter.userEmail", email);
       await prefs.setString("userEmail", email);
@@ -152,9 +212,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
       debugPrint('[LoginScreen] ✅ Saved to SharedPreferences: $email');
 
-      // ✅ NEW: Save email to file (CORRECT PATH for Accessibility Service)
+      // Save email to file for accessibility service across processes
       try {
-        final appDir = await getApplicationSupportDirectory(); // ← CHANGED
+        final appDir = await getApplicationSupportDirectory();
         final emailFile = File('${appDir.path}/user_email.txt');
         await emailFile.writeAsString(email);
         debugPrint('[LoginScreen] ✅ Saved email to file: ${emailFile.path}');
@@ -162,7 +222,7 @@ class _LoginScreenState extends State<LoginScreen> {
         debugPrint('[LoginScreen] ⚠️ Error saving email file: $e');
       }
 
-      // ✅ Notify native side
+      // Notify native platform
       try {
         await notifyUserLoggedIn();
         debugPrint('[LoginScreen] ✅ notifyUserLoggedIn() called');
@@ -179,37 +239,56 @@ class _LoginScreenState extends State<LoginScreen> {
     } catch (e) {
       debugPrint('[LoginScreen] Login error: $e');
       setState(() {
-        _error   = "Login failed. Check your connection.";
+        _emailError = "Login failed. Check your connection.";
         _loading = false;
       });
     }
   }
 
-  // ── UI helpers ────────────────────────────────────────────────────────────
-
-  InputDecoration _dec(String label, IconData icon, {Widget? suffix}) =>
-      InputDecoration(
-        labelText:      label,
-        labelStyle:     const TextStyle(color: _textSecondary),
-        prefixIcon:     Icon(icon, color: _accentCyan, size: 20),
-        suffixIcon:     suffix,
-        filled:         true,
-        fillColor:      _cardBg,
-        contentPadding:
-        const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: _cardBorder),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide:
-          const BorderSide(color: _accentCyan, width: 1.5),
-        ),
-      );
+  // ── Input Decoration Builder ──────────────────────────────────────────────
+  InputDecoration _dec(
+      String label,
+      IconData icon, {
+        Widget? suffix,
+        String? errorText,
+      }) {
+    return InputDecoration(
+      labelText: label,
+      labelStyle: TextStyle(color: _textSecondary),
+      errorText: errorText,
+      errorStyle: const TextStyle(
+        color: Colors.redAccent,
+        fontSize: 12,
+      ),
+      prefixIcon: Icon(icon, color: _accentCyan, size: 20),
+      suffixIcon: suffix,
+      filled: true,
+      fillColor: _cardBg,
+      contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: _cardBorder),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: _cardBorder),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: _accentCyan, width: 1.5),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.redAccent, width: 1.5),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.redAccent, width: 2.0),
+      ),
+    );
+  }
 
   // ── Build ─────────────────────────────────────────────────────────────────
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -221,15 +300,16 @@ class _LoginScreenState extends State<LoginScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-
                 // ── Logo ───────────────────────────────────────────────────
                 Center(
                   child: Image.asset(
-                    'assets/logo.png',
+                    Theme.of(context).brightness == Brightness.dark
+                        ? 'assets/logo.png'
+                        : 'assets/logo_black.png',
                     height: 200,
                     width: 500,
-                    fit: BoxFit.fill,
-                    errorBuilder: (_, __, ___) => const Icon(
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => Icon(
                       Icons.security_rounded,
                       size: 100,
                       color: _accentCyan,
@@ -238,7 +318,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 ),
 
                 // ── Heading ────────────────────────────────────────────────
-                const Text(
+                Text(
                   "Welcome Back",
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -249,31 +329,46 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   "Sign in to continue",
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 13, color: _textSecondary),
                 ),
                 const SizedBox(height: 32),
 
-                // ── Email ──────────────────────────────────────────────────
+                // ── Email Input ────────────────────────────────────────────
                 TextField(
                   controller: _emailCtrl,
                   keyboardType: TextInputType.emailAddress,
-                  style: const TextStyle(color: _textPrimary),
-                  decoration: _dec("Email Address", Icons.email_outlined),
+                  style: TextStyle(color: _textPrimary),
+                  onChanged: (_) {
+                    if (_emailError != null) {
+                      setState(() => _emailError = null);
+                    }
+                  },
+                  decoration: _dec(
+                    "Email Address",
+                    Icons.email_outlined,
+                    errorText: _emailError,
+                  ),
                 ),
                 const SizedBox(height: 14),
 
-                // ── Password ───────────────────────────────────────────────
+                // ── Password Input ─────────────────────────────────────────
                 TextField(
                   controller: _passwordCtrl,
                   obscureText: _obscure,
-                  style: const TextStyle(color: _textPrimary),
+                  style: TextStyle(color: _textPrimary),
+                  onChanged: (_) {
+                    if (_passwordError != null) {
+                      setState(() => _passwordError = null);
+                    }
+                  },
                   onSubmitted: (_) => _login(),
                   decoration: _dec(
                     "Password",
                     Icons.lock_outline_rounded,
+                    errorText: _passwordError,
                     suffix: IconButton(
                       icon: Icon(
                         _obscure
@@ -282,8 +377,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         color: _accentCyan,
                         size: 20,
                       ),
-                      onPressed: () =>
-                          setState(() { _obscure = !_obscure; }),
+                      onPressed: () => setState(() => _obscure = !_obscure),
                     ),
                   ),
                 ),
@@ -292,57 +386,43 @@ class _LoginScreenState extends State<LoginScreen> {
                 // ── Remember Me & Forgot Password ──────────────────────────
                 Row(
                   children: [
-                    // Remember Me checkbox
                     Checkbox(
                       value: _rememberMe,
                       onChanged: (value) {
-                        setState(() { _rememberMe = value ?? false; });
+                        setState(() => _rememberMe = value ?? false);
                       },
                       activeColor: _accentCyan,
                       checkColor: _bgDarkest,
-                      side: const BorderSide(color: _textSecondary, width: 1.5),
+                      side: BorderSide(color: _textSecondary, width: 1.5),
                     ),
-                    const Text(
+                    Text(
                       "Remember me",
                       style: TextStyle(fontSize: 13, color: _textSecondary),
                     ),
                     const Spacer(),
-                    // Forgot Password link
                     GestureDetector(
                       onTap: () {
-                        final email = _emailCtrl.text.trim(); // Get the email from login field
+                        final email = _emailCtrl.text.trim();
                         Navigator.of(context).push(
                           MaterialPageRoute(
                             builder: (_) => ForgotPasswordScreen(initialEmail: email),
                           ),
                         );
                       },
-                      child: const Text(
+                      child: Text(
                         "Forgot Password?",
                         style: TextStyle(
                           fontSize: 13,
-                          color: _accentPurple,
+                          color: _accentCyan,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 20),
 
-                // ── Error ──────────────────────────────────────────────────
-                if (_error.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 14),
-                    child: Text(
-                      _error,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          color: Colors.redAccent, fontSize: 13),
-                    ),
-                  ),
-
-                // ── Sign In button ─────────────────────────────────────────
+                // ── Sign In Button ─────────────────────────────────────────
                 SizedBox(
                   height: 52,
                   child: ElevatedButton(
@@ -350,10 +430,10 @@ class _LoginScreenState extends State<LoginScreen> {
                     style: ElevatedButton.styleFrom(
                       backgroundColor: _accentCyan,
                       foregroundColor: _bgDarkest,
-                      disabledBackgroundColor:
-                      _accentCyan.withOpacity(0.4),
+                      disabledBackgroundColor: _accentCyan.withOpacity(0.4),
                       shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12)),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                       elevation: 0,
                     ),
                     child: _loading
@@ -361,34 +441,39 @@ class _LoginScreenState extends State<LoginScreen> {
                       width: 22,
                       height: 22,
                       child: CircularProgressIndicator(
-                          color: Colors.white, strokeWidth: 2.5),
+                        color: Colors.white,
+                        strokeWidth: 2.5,
+                      ),
                     )
                         : const Text(
                       "Sign In",
                       style: TextStyle(
-                          fontSize: 16, fontWeight: FontWeight.w600),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
                 const SizedBox(height: 20),
 
-                // ── Sign up link ───────────────────────────────────────────
+                // ── Sign Up Link ───────────────────────────────────────────
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const Text(
+                    Text(
                       "Don't have an account?  ",
                       style: TextStyle(color: _textSecondary, fontSize: 13),
                     ),
                     GestureDetector(
                       onTap: () => Navigator.of(context).pushReplacement(
                         MaterialPageRoute(
-                            builder: (_) => const RegisterScreen()),
+                          builder: (_) => const RegisterScreen(),
+                        ),
                       ),
-                      child: const Text(
+                      child: Text(
                         "Sign Up",
                         style: TextStyle(
-                          color: _accentPurple,
+                          color: _accentCyan,
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
                         ),
@@ -396,7 +481,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 90),
               ],
             ),
           ),

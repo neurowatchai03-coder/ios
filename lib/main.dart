@@ -8,9 +8,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
-import 'register_screen.dart';
 import 'dashboard.dart';
 import 'ai_service.dart';
+import 'theme_manager.dart';
 
 // Only import workmanager on Android
 import 'package:workmanager/workmanager.dart' as wm
@@ -66,6 +66,33 @@ debugPrint("WorkManager error: $e");
 }
 
 ////////////////////////////////////////////////////////////
+/// THEME NOTIFIER - Global theme state
+////////////////////////////////////////////////////////////
+
+class ThemeNotifier {
+static final ThemeNotifier _instance = ThemeNotifier._internal();
+
+factory ThemeNotifier() {
+return _instance;
+}
+
+ThemeNotifier._internal();
+
+final ValueNotifier<bool> isDarkTheme = ValueNotifier(true);
+
+Future<void> loadTheme() async {
+final prefs = await SharedPreferences.getInstance();
+isDarkTheme.value = prefs.getBool("isDarkTheme") ?? true;
+}
+
+Future<void> setTheme(bool isDark) async {
+isDarkTheme.value = isDark;
+final prefs = await SharedPreferences.getInstance();
+await prefs.setBool("isDarkTheme", isDark);
+}
+}
+
+////////////////////////////////////////////////////////////
 /// MAIN
 ////////////////////////////////////////////////////////////
 
@@ -78,6 +105,9 @@ SystemUiMode.edgeToEdge,
 );
 
 await Firebase.initializeApp();
+
+// Load theme preference
+await ThemeNotifier().loadTheme();
 
 if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
 try {
@@ -99,10 +129,15 @@ const MyApp({super.key});
 
 @override
 Widget build(BuildContext context) {
+return ValueListenableBuilder<bool>(
+valueListenable: ThemeNotifier().isDarkTheme,
+builder: (context, isDark, _) {
 return MaterialApp(
 debugShowCheckedModeBanner: false,
-theme: ThemeData.dark(),
+theme: isDark ? AppTheme.getDarkTheme() : AppTheme.getLightTheme(),
 home: const SplashScreen(),
+);
+},
 );
 }
 }
@@ -133,20 +168,13 @@ final userEmail = prefs.getString("userEmail") ?? "";
 final userName = prefs.getString("userName") ?? "";
 
 if (loggedIn && userEmail.isNotEmpty) {
-// ✅ SIMPLIFIED: No more permission dialog, directly show dashboard
 if (!mounted) return;
 
-// ✅ Wellness analysis listener is now exclusively in ContentAnalysisTab
-// (Removed duplicate here to prevent conflicts)
-
-// Android-only background tasks
 if (defaultTargetPlatform == TargetPlatform.android) {
 await ensureBackgroundTask();
-// ✅ Notify Android about login (starts services)
 await notifyUserLoggedIn();
 }
 
-// ✅ Go directly to Dashboard
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(
 builder: (_) => Dashboard(
@@ -155,25 +183,17 @@ userName: userName,
 ),
 ),
 );
-} else if (userEmail.isNotEmpty) {
-// User has email but not logged in
+} else {
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(builder: (_) => const LoginScreen()),
 );
-} else {
-// No user data, go to register
-if (!mounted) return;
-Navigator.of(context).pushReplacement(
-MaterialPageRoute(builder: (_) => const RegisterScreen()),
-);
 }
 } catch (e) {
 debugPrint("Splash init error: $e");
-// On any error, fallback to register screen
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
-MaterialPageRoute(builder: (_) => const RegisterScreen()),
+MaterialPageRoute(builder: (_) => const LoginScreen()),
 );
 }
 }

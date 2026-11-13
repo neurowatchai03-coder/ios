@@ -5,13 +5,34 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'dashboard.dart'
-    show bgDarkest, bgLighter, accentCyan, textPrimary, textSecondary,
-    cardBackground, cardBorder;
+import 'theme_manager.dart';
+import 'main.dart';
 
-const Color _purple = Color(0xFF6C5CE7);
+Color get bgDarkest => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkBgDarkest
+    : AppTheme.lightBgDarkest;
+Color get bgLighter => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkBgLighter
+    : AppTheme.lightBgLighter;
+Color get accentCyan => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkAccentCyan
+    : AppTheme.lightAccentCyan;
+Color get textPrimary => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkTextPrimary
+    : AppTheme.lightTextPrimary;
+Color get textSecondary => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkTextSecondary
+    : AppTheme.lightTextSecondary;
+Color get cardBackground => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkCardBackground
+    : AppTheme.lightCardBackground;
+Color get cardBorder => ThemeNotifier().isDarkTheme.value
+    ? AppTheme.darkCardBorder
+    : AppTheme.lightCardBorder;
 
-const _channel = MethodChannel('com.example.untitled5/usage');
+Color _purple = Color(0xFF6C5CE7);
+
+final MethodChannel _channel = MethodChannel('com.example.untitled5/usage');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MODEL
@@ -24,7 +45,7 @@ class TimerApp {
   final int timerMins;
   final Uint8List? iconBytes;
 
-  const TimerApp({
+  TimerApp({
     required this.packageName,
     required this.displayName,
     required this.usedMins,
@@ -74,7 +95,7 @@ String fmtDuration(int mins) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class AppTimersCard extends StatefulWidget {
-  const AppTimersCard({super.key});
+  AppTimersCard({super.key});
 
   @override
   State<AppTimersCard> createState() => _AppTimersCardState();
@@ -119,7 +140,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
 
   /// ✅ Poll for real-time usage updates (every 3 seconds)
   void _startPolling() {
-    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+    _pollTimer = Timer.periodic(Duration(seconds: 3), (_) async {
       if (!_isPolling && _apps.isNotEmpty && mounted) {
         _isPolling = true;
         try {
@@ -172,7 +193,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: cardBackground,
         borderRadius: BorderRadius.circular(18),
@@ -181,7 +202,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
           BoxShadow(
             color: Colors.black.withOpacity(0.2),
             blurRadius: 12,
-            offset: const Offset(0, 4),
+            offset: Offset(0, 4),
           ),
         ],
       ),
@@ -195,10 +216,10 @@ class _AppTimersCardState extends State<AppTimersCard> {
                 color: _purple.withOpacity(0.15),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: const Icon(Icons.timer_outlined, color: _purple, size: 22),
+              child: Icon(Icons.timer_outlined, color: _purple, size: 22),
             ),
-            const SizedBox(width: 12),
-            const Expanded(
+            SizedBox(width: 12),
+            Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -216,19 +237,19 @@ class _AppTimersCardState extends State<AppTimersCard> {
               GestureDetector(
                 onTap: _load,
                 child: Container(
-                  padding: const EdgeInsets.all(8),
+                  padding: EdgeInsets.all(8),
                   decoration: BoxDecoration(
                     color: Colors.white.withOpacity(0.08),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Icon(Icons.refresh_rounded,
+                  child: Icon(Icons.refresh_rounded,
                       color: textSecondary, size: 16),
                 ),
               ),
           ]),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           if (_loading)
-            const Padding(
+            Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
               child: Center(
                 child: CircularProgressIndicator(color: accentCyan, strokeWidth: 2),
@@ -236,14 +257,14 @@ class _AppTimersCardState extends State<AppTimersCard> {
             )
           else if (_error != null)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
+              padding: EdgeInsets.symmetric(vertical: 12),
               child: Row(children: [
-                const Icon(Icons.error_outline_rounded,
+                Icon(Icons.error_outline_rounded,
                     color: Colors.orangeAccent, size: 18),
-                const SizedBox(width: 8),
+                SizedBox(width: 8),
                 Expanded(
                   child: Text(_error!,
-                      style: const TextStyle(
+                      style: TextStyle(
                           color: Colors.orangeAccent, fontSize: 12)),
                 ),
               ]),
@@ -251,28 +272,28 @@ class _AppTimersCardState extends State<AppTimersCard> {
           else if (_activeTimers.isEmpty)
               Column(
                 children: [
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   Container(
                     width: 84, height: 84,
                     decoration: BoxDecoration(
                       color: _purple.withOpacity(0.12),
                       shape: BoxShape.circle,
                     ),
-                    child: const Icon(Icons.timer_outlined, color: _purple, size: 38),
+                    child: Icon(Icons.timer_outlined, color: _purple, size: 38),
                   ),
-                  const SizedBox(height: 16),
-                  const Text("No app timers set yet.",
+                  SizedBox(height: 16),
+                  Text("No app timers set yet.",
                       style: TextStyle(
                           color: textPrimary,
                           fontSize: 15,
                           fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 6),
-                  const Text(
+                  SizedBox(height: 6),
+                  Text(
                     "Set time limits for apps to build healthier digital habits.",
                     textAlign: TextAlign.center,
                     style: TextStyle(color: textSecondary, fontSize: 12, height: 1.5),
                   ),
-                  const SizedBox(height: 18),
+                  SizedBox(height: 18),
                   _addTimerButton(),
                 ],
               )
@@ -280,10 +301,10 @@ class _AppTimersCardState extends State<AppTimersCard> {
               Column(
                 children: [
                   ..._activeTimers.map((a) => Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
+                    padding: EdgeInsets.only(bottom: 12),
                     child: _timerRow(a),
                   )),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   _addTimerButton(label: "Add Another Timer"),
                 ],
               ),
@@ -297,12 +318,12 @@ class _AppTimersCardState extends State<AppTimersCard> {
       width: double.infinity,
       child: OutlinedButton.icon(
         onPressed: _openAddFlow,
-        icon: const Icon(Icons.add_rounded, color: accentCyan, size: 18),
+        icon: Icon(Icons.add_rounded, color: accentCyan, size: 18),
         label: Text(label,
-            style: const TextStyle(
+            style: TextStyle(
                 color: accentCyan, fontSize: 13, fontWeight: FontWeight.w700)),
         style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(vertical: 12),
+          padding: EdgeInsets.symmetric(vertical: 12),
           side: BorderSide(color: accentCyan.withOpacity(0.5)),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         ),
@@ -328,7 +349,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
       onTap: () => _openDetail(app),
       behavior: HitTestBehavior.opaque,
       child: Container(
-        padding: const EdgeInsets.all(12),
+        padding: EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: bgLighter.withOpacity(0.5),
           borderRadius: BorderRadius.circular(14),
@@ -350,18 +371,18 @@ class _AppTimersCardState extends State<AppTimersCard> {
           children: [
             Row(children: [
               _appIcon(app, size: 38),
-              const SizedBox(width: 12),
+              SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(app.displayName,
-                        style: const TextStyle(
+                        style: TextStyle(
                             color: textPrimary,
                             fontSize: 13,
                             fontWeight: FontWeight.w700),
                         overflow: TextOverflow.ellipsis),
-                    const Text("Today's usage",
+                    Text("Today's usage",
                         style: TextStyle(color: textSecondary, fontSize: 11)),
                   ],
                 ),
@@ -379,7 +400,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
                   if (app.isOverLimit)
                     Text(
                       "⚠️ Over limit",
-                      style: const TextStyle(
+                      style: TextStyle(
                           color: Colors.redAccent,
                           fontSize: 10,
                           fontWeight: FontWeight.w600),
@@ -387,7 +408,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
                 ],
               ),
             ]),
-            const SizedBox(height: 10),
+            SizedBox(height: 10),
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
               child: LinearProgressIndicator(
@@ -397,7 +418,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
                 valueColor: AlwaysStoppedAnimation<Color>(barColor),
               ),
             ),
-            const SizedBox(height: 6),
+            SizedBox(height: 6),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -413,7 +434,7 @@ class _AppTimersCardState extends State<AppTimersCard> {
                 if (app.isNearLimit && !app.isOverLimit)
                   Text(
                     "⏰ Approaching limit",
-                    style: const TextStyle(
+                    style: TextStyle(
                         color: Colors.orangeAccent,
                         fontSize: 10,
                         fontWeight: FontWeight.w600),
@@ -457,7 +478,7 @@ class AddAppTimerFlow extends StatefulWidget {
   final List<TimerApp> existingApps;
   final TimerApp? editApp;
 
-  const AddAppTimerFlow({super.key, required this.existingApps, this.editApp});
+  AddAppTimerFlow({super.key, required this.existingApps, this.editApp});
 
   @override
   State<AddAppTimerFlow> createState() => _AddAppTimerFlowState();
@@ -513,7 +534,7 @@ class _AddAppTimerFlowState extends State<AddAppTimerFlow> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: textPrimary),
+          icon: Icon(Icons.arrow_back_rounded, color: textPrimary),
           onPressed: () {
             if (_step == 1 && widget.editApp == null) {
               setState(() => _step = 0);
@@ -530,12 +551,12 @@ class _AddAppTimerFlowState extends State<AddAppTimerFlow> {
               : _step == 1
               ? "Set Daily Limit"
               : "Timer Added",
-          style: const TextStyle(
+          style: TextStyle(
               color: textPrimary, fontSize: 17, fontWeight: FontWeight.w700),
         ),
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
@@ -573,7 +594,7 @@ class _PickAppStep extends StatefulWidget {
   final List<TimerApp> existingApps;
   final ValueChanged<TimerApp> onPicked;
 
-  const _PickAppStep({required this.existingApps, required this.onPicked});
+  _PickAppStep({required this.existingApps, required this.onPicked});
 
   @override
   State<_PickAppStep> createState() => _PickAppStepState();
@@ -599,23 +620,23 @@ class _PickAppStepState extends State<_PickAppStep> {
       ..sort((a, b) => a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase()));
 
     return Padding(
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text("Select the app you want to set a timer for",
+          Text("Select the app you want to set a timer for",
               style: TextStyle(color: textSecondary, fontSize: 13)),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           TextField(
-            style: const TextStyle(color: textPrimary, fontSize: 14),
+            style: TextStyle(color: textPrimary, fontSize: 14),
             onChanged: (v) => setState(() => _query = v),
             decoration: InputDecoration(
               hintText: "Search apps",
-              hintStyle: const TextStyle(color: textSecondary, fontSize: 13),
-              prefixIcon: const Icon(Icons.search_rounded, color: textSecondary, size: 20),
+              hintStyle: TextStyle(color: textSecondary, fontSize: 13),
+              prefixIcon: Icon(Icons.search_rounded, color: textSecondary, size: 20),
               filled: true,
               fillColor: cardBackground,
-              contentPadding: const EdgeInsets.symmetric(vertical: 0),
+              contentPadding: EdgeInsets.symmetric(vertical: 0),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
                 borderSide: BorderSide(color: cardBorder),
@@ -626,14 +647,14 @@ class _PickAppStepState extends State<_PickAppStep> {
               ),
               focusedBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: accentCyan),
+                borderSide: BorderSide(color: accentCyan),
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
           Expanded(
             child: available.isEmpty
-                ? const Center(
+                ? Center(
               child: Padding(
                 padding: EdgeInsets.symmetric(horizontal: 24),
                 child: Text(
@@ -646,13 +667,13 @@ class _PickAppStepState extends State<_PickAppStep> {
                 : ListView(
               children: [
                 if (_query.isEmpty && topUsed.isNotEmpty) ...[
-                  const _SectionLabel("Frequently Used"),
+                  _SectionLabel("Frequently Used"),
                   ...topUsed.map((a) => _AppPickRow(app: a, onTap: widget.onPicked)),
-                  const SizedBox(height: 16),
-                  const _SectionLabel("All Apps"),
+                  SizedBox(height: 16),
+                  _SectionLabel("All Apps"),
                 ],
                 ...allSorted.map((a) => _AppPickRow(app: a, onTap: widget.onPicked)),
-                const SizedBox(height: 20),
+                SizedBox(height: 20),
               ],
             ),
           ),
@@ -664,14 +685,14 @@ class _PickAppStepState extends State<_PickAppStep> {
 
 class _SectionLabel extends StatelessWidget {
   final String text;
-  const _SectionLabel(this.text);
+  _SectionLabel(this.text);
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8, top: 4),
+      padding: EdgeInsets.only(bottom: 8, top: 4),
       child: Text(text,
-          style: const TextStyle(
+          style: TextStyle(
               color: textSecondary,
               fontSize: 11,
               fontWeight: FontWeight.w700,
@@ -683,7 +704,7 @@ class _SectionLabel extends StatelessWidget {
 class _AppPickRow extends StatelessWidget {
   final TimerApp app;
   final ValueChanged<TimerApp> onTap;
-  const _AppPickRow({required this.app, required this.onTap});
+  _AppPickRow({required this.app, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -691,16 +712,16 @@ class _AppPickRow extends StatelessWidget {
       onTap: () => onTap(app),
       borderRadius: BorderRadius.circular(12),
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: EdgeInsets.symmetric(vertical: 8),
         child: Row(children: [
           _appIcon(app, size: 38),
-          const SizedBox(width: 12),
+          SizedBox(width: 12),
           Expanded(
             child: Text(app.displayName,
-                style: const TextStyle(
+                style: TextStyle(
                     color: textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
           ),
-          const Icon(Icons.chevron_right_rounded, color: textSecondary, size: 20),
+          Icon(Icons.chevron_right_rounded, color: textSecondary, size: 20),
         ]),
       ),
     );
@@ -716,7 +737,7 @@ class _SetLimitStep extends StatelessWidget {
   final ValueChanged<int> onMinutesChanged;
   final VoidCallback onSave;
 
-  const _SetLimitStep({
+  _SetLimitStep({
     required this.app,
     required this.minutes,
     required this.saving,
@@ -724,8 +745,7 @@ class _SetLimitStep extends StatelessWidget {
     required this.onSave,
   });
 
-  static const _presets = [15, 30, 45, 60, 120];
-
+  static const List<int> _presets = [15, 30, 45, 60, 120];
   Future<void> _pickCustom(BuildContext context) async {
     final controller = TextEditingController(
       text: minutes > 0 && !_presets.contains(minutes) ? minutes.toString() : "",
@@ -736,28 +756,28 @@ class _SetLimitStep extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         backgroundColor: bgLighter,
         scrollable: true,
-        title: const Text(
+        title: Text(
           "Custom Time",
           style: TextStyle(color: textPrimary, fontSize: 16, fontWeight: FontWeight.w700),
         ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
+            Text(
               "Enter minutes (1-1440)",
               style: TextStyle(color: textSecondary, fontSize: 12),
             ),
-            const SizedBox(height: 16),
+            SizedBox(height: 16),
             TextField(
               controller: controller,
               autofocus: true,
               keyboardType: TextInputType.number,
               inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              style: const TextStyle(color: textPrimary, fontSize: 20),
+              style: TextStyle(color: textPrimary, fontSize: 20),
               textAlign: TextAlign.center,
               decoration: InputDecoration(
                 hintText: "0",
-                hintStyle: const TextStyle(color: textSecondary),
+                hintStyle: TextStyle(color: textSecondary),
                 filled: true,
                 fillColor: cardBackground,
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
@@ -770,7 +790,7 @@ class _SetLimitStep extends StatelessWidget {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text("Cancel", style: TextStyle(color: textSecondary)),
+            child: Text("Cancel", style: TextStyle(color: textSecondary)),
           ),
           ElevatedButton(
             onPressed: () {
@@ -779,12 +799,12 @@ class _SetLimitStep extends StatelessWidget {
                 Navigator.pop(ctx, v);
               } else {
                 ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(content: Text("Enter a valid time between 1 and 1440 mins")),
+                  SnackBar(content: Text("Enter a valid time between 1 and 1440 mins")),
                 );
               }
             },
             style: ElevatedButton.styleFrom(backgroundColor: accentCyan, foregroundColor: bgDarkest),
-            child: const Text("Set"),
+            child: Text("Set"),
           ),
         ],
       ),
@@ -801,23 +821,23 @@ class _SetLimitStep extends StatelessWidget {
       children: [
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Center(
                   child: Column(children: [
                     _appIcon(app, size: 64),
-                    const SizedBox(height: 12),
+                    SizedBox(height: 12),
                     Text(app.displayName,
-                        style: const TextStyle(
+                        style: TextStyle(
                             color: textPrimary, fontSize: 18, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 4),
-                    const Text("How long can this app be used each day?",
+                    SizedBox(height: 4),
+                    Text("How long can this app be used each day?",
                         style: TextStyle(color: textSecondary, fontSize: 12)),
                   ]),
                 ),
-                const SizedBox(height: 24),
+                SizedBox(height: 24),
                 Container(
                   decoration: BoxDecoration(
                     color: cardBackground,
@@ -834,7 +854,7 @@ class _SetLimitStep extends StatelessWidget {
                       _LimitOptionTile(
                         label: isCustom ? "Custom Time (${fmtDuration(minutes)})" : "Custom Time",
                         selected: isCustom,
-                        trailing: const Icon(Icons.chevron_right_rounded,
+                        trailing: Icon(Icons.chevron_right_rounded,
                             color: textSecondary, size: 20),
                         onTap: () => _pickCustom(context),
                         isLast: true,
@@ -847,7 +867,7 @@ class _SetLimitStep extends StatelessWidget {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(20),
           child: SizedBox(
             width: double.infinity,
             height: 50,
@@ -860,11 +880,11 @@ class _SetLimitStep extends StatelessWidget {
                 elevation: 0,
               ),
               child: saving
-                  ? const SizedBox(
+                  ? SizedBox(
                 width: 20, height: 20,
                 child: CircularProgressIndicator(color: bgDarkest, strokeWidth: 2),
               )
-                  : const Text("Save Timer",
+                  : Text("Save Timer",
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
             ),
           ),
@@ -881,7 +901,7 @@ class _LimitOptionTile extends StatelessWidget {
   final Widget? trailing;
   final bool isLast;
 
-  const _LimitOptionTile({
+  _LimitOptionTile({
     required this.label,
     required this.selected,
     required this.onTap,
@@ -894,11 +914,11 @@ class _LimitOptionTile extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(
           border: isLast
               ? null
-              : const Border(bottom: BorderSide(color: cardBorder, width: 1)),
+              : Border(bottom: BorderSide(color: cardBorder, width: 1)),
         ),
         child: Row(children: [
           Expanded(
@@ -927,12 +947,12 @@ class _ConfirmStep extends StatelessWidget {
   final int minutes;
   final VoidCallback onDone;
 
-  const _ConfirmStep({required this.app, required this.minutes, required this.onDone});
+  _ConfirmStep({required this.app, required this.minutes, required this.onDone});
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(24),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -942,19 +962,19 @@ class _ConfirmStep extends StatelessWidget {
               color: Colors.greenAccent.withOpacity(0.15),
               shape: BoxShape.circle,
             ),
-            child: const Icon(Icons.check_rounded, color: Colors.greenAccent, size: 46),
+            child: Icon(Icons.check_rounded, color: Colors.greenAccent, size: 46),
           ),
-          const SizedBox(height: 20),
-          const Text("Timer Added",
+          SizedBox(height: 20),
+          Text("Timer Added",
               style: TextStyle(color: textPrimary, fontSize: 20, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 8),
+          SizedBox(height: 8),
           Text(
             "${app.displayName} is limited to ${fmtDuration(minutes)} per day. "
                 "You'll see it on your dashboard.",
             textAlign: TextAlign.center,
-            style: const TextStyle(color: textSecondary, fontSize: 13, height: 1.5),
+            style: TextStyle(color: textSecondary, fontSize: 13, height: 1.5),
           ),
-          const SizedBox(height: 28),
+          SizedBox(height: 28),
 
           // ✅ FIX: Replaced SliverFillRemaining with Expanded
           Expanded(
@@ -972,7 +992,7 @@ class _ConfirmStep extends StatelessWidget {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                       elevation: 0,
                     ),
-                    child: const Text("Done",
+                    child: Text("Done",
                         style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
                   ),
                 ),
@@ -990,7 +1010,7 @@ class _ConfirmStep extends StatelessWidget {
 
 class AppTimerDetailScreen extends StatefulWidget {
   final TimerApp app;
-  const AppTimerDetailScreen({super.key, required this.app});
+  AppTimerDetailScreen({super.key, required this.app});
 
   @override
   State<AppTimerDetailScreen> createState() => _AppTimerDetailScreenState();
@@ -1005,7 +1025,7 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
   void initState() {
     super.initState();
     // Refresh usage every 2 seconds
-    _refreshTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+    _refreshTimer = Timer.periodic(Duration(seconds: 2), (_) async {
       try {
         final raw = await _channel.invokeMethod<String>('getInstalledAppsForTimer');
         if (raw != null && mounted) {
@@ -1034,7 +1054,7 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
   Future<void> _editLimit() async {
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => AddAppTimerFlow(existingApps: const [], editApp: _app),
+        builder: (_) => AddAppTimerFlow(existingApps: [], editApp: _app),
       ),
     );
     if (changed == true && mounted) {
@@ -1047,20 +1067,20 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: bgLighter,
-        title: const Text("Remove Timer?",
+        title: Text("Remove Timer?",
             style: TextStyle(color: textPrimary, fontSize: 17, fontWeight: FontWeight.w700)),
         content: Text(
           "This will remove the daily limit for ${_app.displayName}.",
-          style: const TextStyle(color: textSecondary, fontSize: 13, height: 1.5),
+          style: TextStyle(color: textSecondary, fontSize: 13, height: 1.5),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text("Cancel", style: TextStyle(color: accentCyan)),
+            child: Text("Cancel", style: TextStyle(color: accentCyan)),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text("Remove",
+            child: Text("Remove",
                 style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w700)),
           ),
         ],
@@ -1101,15 +1121,15 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: textPrimary),
+          icon: Icon(Icons.arrow_back_rounded, color: textPrimary),
           onPressed: () => Navigator.of(context).pop(false),
         ),
         title: Text(_app.displayName,
-            style: const TextStyle(
+            style: TextStyle(
                 color: textPrimary, fontSize: 17, fontWeight: FontWeight.w700)),
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
@@ -1118,20 +1138,20 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
         ),
         child: SafeArea(
           child: _busy
-              ? const Center(
+              ? Center(
               child: CircularProgressIndicator(color: accentCyan, strokeWidth: 2))
               : SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Center(
                   child: Column(children: [
                     _appIcon(_app, size: 72),
-                    const SizedBox(height: 14),
-                    const Text("Today's Usage",
+                    SizedBox(height: 14),
+                    Text("Today's Usage",
                         style: TextStyle(color: textSecondary, fontSize: 12)),
-                    const SizedBox(height: 4),
+                    SizedBox(height: 4),
                     Text(fmtDuration(_app.usedMins),
                         style: TextStyle(
                             color: overLimit ? Colors.redAccent : textPrimary,
@@ -1139,9 +1159,9 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
                             fontWeight: FontWeight.w800)),
                   ]),
                 ),
-                const SizedBox(height: 24),
+                SizedBox(height: 24),
                 Container(
-                  padding: const EdgeInsets.all(16),
+                  padding: EdgeInsets.all(16),
                   decoration: BoxDecoration(
                     color: cardBackground,
                     borderRadius: BorderRadius.circular(16),
@@ -1163,19 +1183,19 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text("Daily Limit",
+                          Text("Daily Limit",
                               style: TextStyle(
                                   color: textPrimary,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w600)),
                           Text(fmtDuration(_app.timerMins),
-                              style: const TextStyle(
+                              style: TextStyle(
                                   color: textPrimary,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w700)),
                         ],
                       ),
-                      const SizedBox(height: 12),
+                      SizedBox(height: 12),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(6),
                         child: LinearProgressIndicator(
@@ -1186,7 +1206,7 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
                               overLimit ? Colors.redAccent : accentCyan),
                         ),
                       ),
-                      const SizedBox(height: 8),
+                      SizedBox(height: 8),
                       Text(
                         overLimit
                             ? "⚠️ Limit reached — app should be blocked"
@@ -1199,7 +1219,7 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 20),
+                SizedBox(height: 20),
                 _actionTile(
                   icon: Icons.edit_outlined,
                   color: accentCyan,
@@ -1243,15 +1263,15 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
     required String title,
     required String subtitle,
     required VoidCallback onTap,
-    Color titleColor = textPrimary,
+    Color? titleColor,
   }) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: EdgeInsets.only(bottom: 12),
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.all(14),
+          padding: EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: cardBackground,
             borderRadius: BorderRadius.circular(14),
@@ -1266,21 +1286,21 @@ class _AppTimerDetailScreenState extends State<AppTimerDetailScreen> {
               ),
               child: Icon(icon, color: color, size: 19),
             ),
-            const SizedBox(width: 12),
+            SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(title,
                       style: TextStyle(
-                          color: titleColor, fontSize: 14, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 2),
+                          color: titleColor ?? textPrimary, fontSize: 14, fontWeight: FontWeight.w700)),
+                  SizedBox(height: 2),
                   Text(subtitle,
-                      style: const TextStyle(color: textSecondary, fontSize: 11)),
+                      style: TextStyle(color: textSecondary, fontSize: 11)),
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right_rounded, color: textSecondary, size: 20),
+            Icon(Icons.chevron_right_rounded, color: textSecondary, size: 20),
           ]),
         ),
       ),

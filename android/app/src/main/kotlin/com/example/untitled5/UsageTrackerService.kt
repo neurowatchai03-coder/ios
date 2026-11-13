@@ -34,6 +34,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
 class UsageTrackerService : Service() {
 
@@ -46,8 +47,14 @@ class UsageTrackerService : Service() {
         const val BACKFILL_DAYS = 30
 
         const val MIN_SESSION_MS = 0L
-        const val MIN_REPORT_MS = 60_000L
+
+        // Apps used for at least 1 second are reported (like "View All" in Digital Wellbeing).
+        const val MIN_REPORT_MS = 1_000L
         const val EVENT_RETENTION_DAYS = 7
+
+        // Bump this whenever the calculation changes. Old stored days are recomputed
+        // (if Android still has their events) when their version is lower.
+        const val ALGO_VERSION = 2L
 
         const val MAX_TOTAL_HOURS = 23L
         const val MAX_TOTAL_MS = MAX_TOTAL_HOURS * 3600_000L
@@ -64,107 +71,267 @@ class UsageTrackerService : Service() {
         const val JOB_ID_PERIODIC = 42
         const val JOB_ID_EOD = 43
 
-        // ── App Timers (Digital Wellbeing style) ──────────────────────────
         const val TIMER_PREFS_NAME = "AppTimerPrefs"
         const val TIMER_KEY = "timer_map"
 
-        // ── Sleep / post-midnight window ───────────────────────────────────
-        const val SLEEP_WINDOW_END_HOUR = 6 // track usage from 12:00 AM to 6:00 AM
+        const val SLEEP_WINDOW_END_HOUR = 6
 
+        // Safety net only: an activity "resumed" with no pause / screen-off / keyguard /
+        // shutdown event for longer than this is treated as orphaned (missed event).
+        const val ORPHAN_SESSION_CAP_MS = 6 * 3600_000L
+
+        // Raw UsageEvents types (literals so we don't depend on compile SDK level).
+        private const val EV_RESUMED = 1                 // ACTIVITY_RESUMED / MOVE_TO_FOREGROUND
+        private const val EV_PAUSED = 2                  // ACTIVITY_PAUSED  / MOVE_TO_BACKGROUND
+        private const val EV_SCREEN_INTERACTIVE = 15
+        private const val EV_SCREEN_NON_INTERACTIVE = 16
+        private const val EV_KEYGUARD_SHOWN = 17
+        private const val EV_KEYGUARD_HIDDEN = 18
+        private const val EV_STOPPED = 23                // ACTIVITY_STOPPED
+        private const val EV_SHUTDOWN = 26               // DEVICE_SHUTDOWN
+
+        // Two segments of the same app closer than this are one session.
+        private const val SESSION_GAP_MS = 2_000L
+        private const val CONTINUOUS_GAP_MS = 5_000L
+        private const val LOOKBACK_MS = ORPHAN_SESSION_CAP_MS
+
+        // Only things Digital Wellbeing also ignores: launchers, System UI, recents and the
+        // bare "android" package. Everything else (Settings, Phone, photo editors, Play
+        // services...) is real foreground time and is now counted.
         private val EXCLUDED_PACKAGES = setOf(
             "com.miui.home", "com.android.launcher", "com.android.launcher2", "com.android.launcher3",
             "com.google.android.apps.nexuslauncher", "com.sec.android.app.launcher", "com.oneplus.launcher",
             "com.oppo.launcher", "com.realme.launcher", "com.vivo.launcher", "com.asus.launcher",
             "com.huawei.android.launcher", "com.nothing.launcher", "com.hihonor.android.launcher",
             "com.lge.launcher3", "com.tcl.launcher", "com.transsion.launcher", "com.itel.launcher",
-            "com.infinix.launcher", "com.android.systemui", "com.android.settings", "com.miui.securitycenter",
-            "com.miui.home.recents", "com.android.systemui.recents", "com.samsung.android.app.recents",
-            "com.android.internal.systemui", "com.google.android.apps.wellbeing",
-            "com.samsung.android.digitalwellbeing", "com.realme.wellbeing", "com.oppo.health",
-            "com.xiaomi.health", "com.vivo.health", "com.google.android.inputmethod.latin",
-            "com.samsung.android.inputmethod", "com.miui.inputmethod", "com.touchtype.swiftkey",
-            "com.swiftkey.swiftkeyapp", "com.google.android.apps.inputmethod.hindi",
-            "com.google.android.apps.inputmethod.tamil", "com.android.incallui",
-            "com.samsung.android.incallui", "com.android.phone", "com.android.server.telecom",
-            "com.google.android.gms", "com.google.android.gsf", "com.google.process.gapps",
-            "com.google.android.gms.persistent", "com.google.android.ext.services",
-            "com.android.providers.media", "com.android.providers.downloads", "com.android.documentsui",
-            "com.android.fileexplorer", "android", "com.android.se", "com.android.se.service",
-            "com.camerasideas.inshot", "com.adobe.lightroom", "com.adobe.photoshop.express",
-            "com.niksoftware.snapseed", "com.vsco.cam", "com.picsart.studio", "com.pixlr.express",
-            "com.canva.editor", "com.google.android.apps.restore", "com.android.managedprovisioning",
-            "com.android.backupconfirm", "com.android.shell", "com.android.defcontainer"
+            "com.infinix.launcher", "com.android.systemui", "com.miui.home.recents",
+            "com.android.systemui.recents", "com.samsung.android.app.recents",
+            "com.android.internal.systemui", "android"
         )
 
-        // ── NEW: App session data class ───────────────────────────────────
         data class AppSession(
             val startTime: Long,
             val endTime: Long,
             val durationMs: Long
         )
 
-        fun getAppSessionsForWindow(context: Context, pkg: String, windowStart: Long, windowEnd: Long): List<AppSession> {
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val sessions = mutableListOf<AppSession>()
-            val lastFg = mutableMapOf<String, Long>()
+        /** One continuous stretch of a single app being in the foreground. */
+        data class Seg(val pkg: String, val start: Long, val end: Long)
 
-            try {
-                val iter = usm.queryEvents(windowStart - 86_400_000L, windowEnd)
-                val event = UsageEvents.Event()
-
-                while (iter.hasNextEvent()) {
-                    iter.getNextEvent(event)
-                    if (event.packageName in EXCLUDED_PACKAGES) continue
-
-                    when (event.eventType) {
-                        UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                            if (event.packageName == pkg) {
-                                lastFg[pkg] = event.timeStamp
-                            }
-                        }
-                        UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                            if (event.packageName == pkg) {
-                                val startTime = lastFg.remove(pkg)
-                                if (startTime != null) {
-                                    val overlapStart = maxOf(startTime, windowStart)
-                                    val overlapEnd = minOf(event.timeStamp, windowEnd)
-                                    if (overlapEnd > overlapStart) {
-                                        val durationMs = overlapEnd - overlapStart
-                                        sessions.add(AppSession(overlapStart, overlapEnd, durationMs))
-                                    }
-                                }
-                            }
-                        }
-                        UsageEvents.Event.KEYGUARD_SHOWN -> {
-                            if (lastFg.containsKey(pkg)) {
-                                val startTime = lastFg.remove(pkg)
-                                val overlapStart = maxOf(startTime!!, windowStart)
-                                val overlapEnd = minOf(event.timeStamp, windowEnd)
-                                if (overlapEnd > overlapStart) {
-                                    val durationMs = overlapEnd - overlapStart
-                                    sessions.add(AppSession(overlapStart, overlapEnd, durationMs))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Handle app still in foreground at window end
-                if (lastFg.containsKey(pkg)) {
-                    val startTime = lastFg.remove(pkg)!!
-                    val overlapStart = maxOf(startTime, windowStart)
-                    val maxSessionSanityCap = 20 * 60 * 1000L
-                    val overlapEnd = minOf(startTime + maxSessionSanityCap, windowEnd)
-                    if (overlapEnd > overlapStart) {
-                        val durationMs = overlapEnd - overlapStart
-                        sessions.add(AppSession(overlapStart, overlapEnd, durationMs))
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error getting sessions: ${e.message}")
+        class UsageResult(val raw: List<Seg>, val pickups: Int) {
+            /** ms per package (uses raw segments so no gap time is ever added). */
+            fun usageMap(): Map<String, Long> {
+                val m = mutableMapOf<String, Long>()
+                raw.forEach { m[it.pkg] = (m[it.pkg] ?: 0L) + (it.end - it.start) }
+                return m
             }
 
-            return sessions.sortedBy { it.startTime }
+            /** Adjacent segments of the same app (gap <= gapMs) joined into sessions. */
+            fun merged(gapMs: Long): List<Seg> {
+                val out = mutableListOf<Seg>()
+                for (s in raw.sortedBy { it.start }) {
+                    val last = out.lastOrNull()
+                    if (last != null && last.pkg == s.pkg && s.start - last.end <= gapMs) {
+                        out[out.size - 1] = Seg(last.pkg, last.start, maxOf(last.end, s.end))
+                    } else out.add(s)
+                }
+                return out
+            }
+        }
+
+        /**
+         * Single source of truth for all usage numbers (same approach Digital Wellbeing uses):
+         *  - only ONE app can be in the foreground at a time
+         *  - an app session ends on: pause/stop of its last activity, another app resuming
+         *    (including launcher / system UI), screen off, keyguard shown, device shutdown
+         *  - a session still open at "now" only counts while the screen is interactive
+         */
+        fun computeUsage(context: Context, windowStart: Long, windowEnd: Long): UsageResult {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val raw = mutableListOf<Seg>()
+            var pickups = 0
+            var lastPickup = 0L
+            var openPkg: String? = null
+            var openStart = 0L
+            val openClasses = mutableSetOf<String>()
+            var lastEventTs = windowStart
+
+            fun addClipped(pkg: String, start: Long, end: Long) {
+                val s = maxOf(start, windowStart)
+                val e = minOf(end, windowEnd)
+                if (e > s) raw.add(Seg(pkg, s, e))
+            }
+
+            fun closeOpen(ts: Long) {
+                val p = openPkg
+                if (p != null) addClipped(p, openStart, minOf(ts, openStart + ORPHAN_SESSION_CAP_MS))
+                openPkg = null
+                openClasses.clear()
+            }
+
+            try {
+                val iter = usm.queryEvents(windowStart - LOOKBACK_MS, windowEnd)
+                val ev = UsageEvents.Event()
+                while (iter.hasNextEvent()) {
+                    iter.getNextEvent(ev)
+                    val ts = ev.timeStamp
+                    val type = ev.eventType
+                    val pkg = ev.packageName ?: ""
+                    lastEventTs = ts
+
+                    if (ts in windowStart..windowEnd &&
+                        (type == EV_KEYGUARD_HIDDEN || type == EV_SCREEN_INTERACTIVE)) {
+                        if (ts - lastPickup > 10_000L) { pickups++; lastPickup = ts }
+                    }
+
+                    when (type) {
+                        EV_RESUMED -> {
+                            if (pkg in EXCLUDED_PACKAGES || pkg.isEmpty()) {
+                                // launcher / system UI in front => whatever was open is now hidden
+                                closeOpen(ts)
+                            } else {
+                                if (openPkg != null && openPkg != pkg) closeOpen(ts)
+                                if (openPkg == null) { openPkg = pkg; openStart = ts; openClasses.clear() }
+                                ev.className?.let { openClasses.add(it) }
+                            }
+                        }
+                        EV_PAUSED, EV_STOPPED -> {
+                            if (pkg == openPkg) {
+                                ev.className?.let { openClasses.remove(it) }
+                                if (openClasses.isEmpty()) closeOpen(ts)
+                            }
+                        }
+                        EV_SCREEN_NON_INTERACTIVE, EV_KEYGUARD_SHOWN, EV_SHUTDOWN -> closeOpen(ts)
+                    }
+                }
+
+                val op = openPkg
+                if (op != null) {
+                    var end = windowEnd
+                    val live = windowEnd >= System.currentTimeMillis() - 10_000L
+                    if (live) {
+                        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                        if (!pm.isInteractive) end = minOf(end, maxOf(lastEventTs, openStart))
+                    }
+                    end = minOf(end, openStart + ORPHAN_SESSION_CAP_MS)
+                    addClipped(op, openStart, end)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "computeUsage error: ${e.message}")
+            }
+            return UsageResult(raw, pickups)
+        }
+
+        // ---------- Live foreground tracker (incremental, replaces the 2-second window) ----------
+        private val fgLock = Any()
+        private var fgPkg: String? = null
+        private val fgClasses = mutableSetOf<String>()
+        private var fgCursor = 0L
+
+        /**
+         * Returns the app currently in the foreground (null for launcher / system UI / screen off).
+         * Keeps state between calls and only reads NEW events, so an app that has been in front
+         * for minutes is still reported correctly.
+         */
+        fun currentForeground(context: Context): String? = synchronized(fgLock) {
+            try {
+                val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                val now = System.currentTimeMillis()
+                val from = if (fgCursor == 0L) now - LOOKBACK_MS else fgCursor
+                val iter = usm.queryEvents(from, now + 1000L)
+                val ev = UsageEvents.Event()
+                while (iter.hasNextEvent()) {
+                    iter.getNextEvent(ev)
+                    val pkg = ev.packageName ?: ""
+                    when (ev.eventType) {
+                        EV_RESUMED -> {
+                            if (pkg in EXCLUDED_PACKAGES || pkg.isEmpty()) {
+                                fgPkg = null; fgClasses.clear()
+                            } else {
+                                if (fgPkg != pkg) { fgPkg = pkg; fgClasses.clear() }
+                                ev.className?.let { fgClasses.add(it) }
+                            }
+                        }
+                        EV_PAUSED, EV_STOPPED -> {
+                            if (pkg == fgPkg) {
+                                ev.className?.let { fgClasses.remove(it) }
+                                if (fgClasses.isEmpty()) fgPkg = null
+                            }
+                        }
+                        EV_SCREEN_NON_INTERACTIVE, EV_KEYGUARD_SHOWN, EV_SHUTDOWN -> {
+                            fgPkg = null; fgClasses.clear()
+                        }
+                    }
+                }
+                // overlap by 1s so late-delivered events are never missed (replay is idempotent)
+                fgCursor = now - 1000L
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (!pm.isInteractive) { fgPkg = null; fgClasses.clear() }
+            } catch (e: Exception) {
+                Log.e(TAG, "currentForeground error: ${e.message}")
+            }
+            fgPkg
+        }
+
+        private fun addHourly(arr: LongArray, segs: List<Seg>) {
+            val cal = Calendar.getInstance()
+            for (s in segs) {
+                var t = s.start
+                while (t < s.end) {
+                    cal.timeInMillis = t
+                    val h = cal.get(Calendar.HOUR_OF_DAY)
+                    cal.set(Calendar.MINUTE, 0); cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+                    cal.add(Calendar.HOUR_OF_DAY, 1)
+                    val next = minOf(maxOf(cal.timeInMillis, t + 1), s.end)
+                    arr[h] += next - t
+                    t = next
+                }
+            }
+        }
+
+        private fun continuousFrom(r: UsageResult): Map<String, Int> {
+            val res = mutableMapOf<String, Int>()
+            r.merged(CONTINUOUS_GAP_MS).forEach { s ->
+                val mins = ((s.end - s.start) / 60_000L).toInt()
+                if (mins >= CONTINUOUS_ALERT_MINS && mins > (res[s.pkg] ?: 0)) res[s.pkg] = mins
+            }
+            return res
+        }
+
+        private fun usageMapViaStats(context: Context, windowStart: Long, windowEnd: Long): Map<String, Long> {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val res = mutableMapOf<String, Long>()
+            val windowDurMs = windowEnd - windowStart
+            try {
+                usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, windowStart - 1000, windowEnd + 1000)?.forEach { st ->
+                    val pkg = st.packageName ?: return@forEach
+                    if (pkg in EXCLUDED_PACKAGES) return@forEach
+                    if (st.firstTimeStamp < windowStart - 60_000L || st.firstTimeStamp >= windowEnd) return@forEach
+                    val ms = st.totalTimeInForeground.coerceAtMost(windowDurMs)
+                    if (ms > (res[pkg] ?: 0L)) res[pkg] = ms
+                }
+            } catch (e: Exception) { Log.e(TAG, "usageStats error: ${e.message}") }
+            return res
+        }
+
+        fun getUsageMapForWindowStatic(context: Context, windowStart: Long, windowEnd: Long): Map<String, Long> {
+            val daysAgo = ((System.currentTimeMillis() - windowStart) / 86_400_000L).toInt()
+            val map = if (daysAgo < EVENT_RETENTION_DAYS)
+                computeUsage(context, windowStart, minOf(windowEnd, System.currentTimeMillis())).usageMap()
+            else usageMapViaStats(context, windowStart, windowEnd)
+            return map.filter { it.value >= MIN_REPORT_MS }
+        }
+
+        fun getAppSessionsForWindow(context: Context, pkg: String, windowStart: Long, windowEnd: Long): List<AppSession> {
+            return try {
+                computeUsage(context, windowStart, windowEnd).merged(SESSION_GAP_MS)
+                    .filter { it.pkg == pkg }
+                    .map { AppSession(it.start, it.end, it.end - it.start) }
+                    .sortedBy { it.startTime }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting sessions: ${e.message}")
+                emptyList()
+            }
         }
 
         fun buildSessionsJson(sessions: List<AppSession>): JSONObject {
@@ -172,65 +339,35 @@ class UsageTrackerService : Service() {
             val timeFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
 
             sessions.forEach { session ->
-
-                // Convert the real timestamp to LOCAL phone time.
-                // This fixes the timezone/hour-shift problem.
-                val startCalendar = Calendar.getInstance().apply {
-                    timeInMillis = session.startTime
-                }
-
-                val endCalendar = Calendar.getInstance().apply {
-                    timeInMillis = session.endTime
-                }
-
-                val startMinutes =
-                    startCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
-                            startCalendar.get(Calendar.MINUTE)
-
-                val endMinutes =
-                    endCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
-                            endCalendar.get(Calendar.MINUTE)
+                val startCalendar = Calendar.getInstance().apply { timeInMillis = session.startTime }
+                val endCalendar = Calendar.getInstance().apply { timeInMillis = session.endTime }
+                val startMinutes = startCalendar.get(Calendar.HOUR_OF_DAY) * 60 + startCalendar.get(Calendar.MINUTE)
+                val endMinutes = endCalendar.get(Calendar.HOUR_OF_DAY) * 60 + endCalendar.get(Calendar.MINUTE)
 
                 val obj = JSONObject()
-
-                // Human-readable times
-                obj.put(
-                    "startTime",
-                    timeFormat.format(Date(session.startTime))
-                )
-
-                obj.put(
-                    "endTime",
-                    timeFormat.format(Date(session.endTime))
-                )
-
-                // IMPORTANT:
-                // Use local clock time instead of epoch % 24 hours.
-                obj.put(
-                    "startMinutes",
-                    startMinutes
-                )
-
-                obj.put(
-                    "endMinutes",
-                    endMinutes
-                )
-
-                // Keep seconds for accurate chart calculation.
-                obj.put(
-                    "durationMinutes",
-                    session.durationMs / 60_000.0
-                )
-
-                obj.put(
-                    "durationMs",
-                    session.durationMs
-                )
-
+                obj.put("startTime", timeFormat.format(Date(session.startTime)))
+                obj.put("endTime", timeFormat.format(Date(session.endTime)))
+                obj.put("startMinutes", startMinutes)
+                obj.put("endMinutes", endMinutes)
+                obj.put("durationMinutes", session.durationMs / 60_000.0)
+                obj.put("durationMs", session.durationMs)
                 sessionsArray.put(obj)
             }
-
             return JSONObject().put("sessions", sessionsArray)
+        }
+
+        fun isAccessibilityServiceEnabled(context: Context): Boolean {
+            return try {
+                val enabledServices = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val expectedService = ComponentName(context, AppTimerEnforcementService::class.java).flattenToString()
+                enabledServices.split(':').any { it.equals(expectedService, ignoreCase = true) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error checking accessibility service status: ${e.message}")
+                false
+            }
         }
 
         fun startService(context: Context) {
@@ -304,19 +441,30 @@ class UsageTrackerService : Service() {
             startService(context)
         }
 
+        private fun readUser(context: Context): Pair<String?, String> {
+            val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val email = prefs.getString("flutter.userEmail", null) ?: prefs.getString("flutter.flutter.userEmail", null)
+            val name = prefs.getString("flutter.userName", null)
+                ?: prefs.getString("flutter.flutter.userName", null)
+                ?: email?.substringBefore('@') ?: "User"
+            return Pair(email, name)
+        }
+
         fun doUpload(context: Context, isEndOfDay: Boolean = false, forceDate: String? = null): JSONObject? {
             try { FirebaseApp.initializeApp(context) } catch (_: Exception) {}
             val db = FirebaseFirestore.getInstance()
-            val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val userEmail = prefs.getString("flutter.userEmail", null) ?: prefs.getString("flutter.flutter.userEmail", null)
+            val (userEmail, userName) = readUser(context)
             if (userEmail.isNullOrEmpty()) return null
 
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
             val now = System.currentTimeMillis()
             val (windowStart, windowEnd) = if (forceDate != null) windowForDateKey(forceDate) else Pair(startOfTodayMs(), now)
-            val dateKey = forceDate ?: SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(windowStart))
-            val yesterdayKey = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(windowStart - 86_400_000L))
+            val dateKey = forceDate ?: fmt.format(Date(windowStart))
+            val yesterdayKey = fmt.format(Date(windowStart - 86_400_000L))
+            val isTodayDoc = dateKey == fmt.format(Date(startOfTodayMs()))
 
-            val json = try { buildUsageJsonForWindow(context, windowStart, windowEnd) } catch (e: Exception) { return null }
+            // Only "today" feeds the live timer enforcer.
+            val json = try { buildUsageJsonForWindow(context, windowStart, windowEnd, updateEnforcer = isTodayDoc) } catch (e: Exception) { return null }
             val ref = db.collection("reports").document(userEmail)
 
             var prevTotalMins: Int? = null; var prevApps: Int? = null
@@ -332,10 +480,12 @@ class UsageTrackerService : Service() {
                 }
             } catch (e: Exception) {}
 
-            val payload = buildPayload(userEmail, json, prevTotalMins, prevApps, prevFocusMins, prevPickups, isEndOfDay)
+            val payload = buildPayload(userEmail, userName, json, prevTotalMins, prevApps, prevFocusMins, prevPickups, isEndOfDay)
 
             try {
-                Tasks.await<Void>(ref.set(payload))
+                // The top-level doc is the "today" doc. It must NEVER be overwritten
+                // with a past day's data.
+                if (isTodayDoc) Tasks.await<Void>(ref.set(payload))
                 Tasks.await<Void>(ref.collection("days").document(dateKey).set(payload))
             } catch (e: Exception) {
                 Log.e(TAG, "✗ Firestore write failed: ${e.message}")
@@ -344,7 +494,7 @@ class UsageTrackerService : Service() {
         }
 
         private fun buildPayload(
-            userEmail: String, json: JSONObject,
+            userEmail: String, userName: String, json: JSONObject,
             prevTotalMins: Int?, prevApps: Int?, prevFocusMins: Int?, prevPickups: Int?,
             isEndOfDay: Boolean
         ): Map<String, Any?> {
@@ -367,6 +517,7 @@ class UsageTrackerService : Service() {
                         "packageName" to appNode.optString("packageName"),
                         "displayName" to appNode.optString("displayName"),
                         "durationMins" to appNode.optLong("durationMins"),
+                        "durationSecs" to appNode.optLong("durationSecs"),
                         "launches" to appNode.optInt("launches")
                     ))
                 }
@@ -376,7 +527,7 @@ class UsageTrackerService : Service() {
             }
 
             return mutableMapOf<String, Any?>(
-                "userName" to "Jay Mistry",
+                "userName" to userName,
                 "userEmail" to userEmail,
                 "report" to json.optString("report"),
                 "updatedAt" to json.optString("updatedAt"),
@@ -384,6 +535,7 @@ class UsageTrackerService : Service() {
                 "apps" to appsList,
                 "hourlyBreakdown" to hourlyMap,
                 "totalMins" to json.optLong("totalMins"),
+                "totalSecs" to json.optLong("totalSecs"),
                 "appCount" to json.optInt("appCount"),
                 "focusMinutes" to json.optLong("focusMinutes"),
                 "pickups" to json.optInt("pickups"),
@@ -394,6 +546,7 @@ class UsageTrackerService : Service() {
                 "uploadedByJob" to true,
                 "isEndOfDay" to isEndOfDay,
                 "dataSource" to json.optString("dataSource"),
+                "algoVersion" to ALGO_VERSION,
                 "timestamp" to System.currentTimeMillis()
             ).also { map ->
                 if (prevTotalMins != null) map["prevTotalMins"] = prevTotalMins
@@ -406,8 +559,7 @@ class UsageTrackerService : Service() {
         fun runFullBackfill(context: Context, forceOverwrite: Boolean = false) {
             try { FirebaseApp.initializeApp(context) } catch (_: Exception) {}
             val db = FirebaseFirestore.getInstance()
-            val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val userEmail = prefs.getString("flutter.userEmail", null) ?: prefs.getString("flutter.flutter.userEmail", null)
+            val (userEmail, userName) = readUser(context)
             if (userEmail.isNullOrEmpty()) return
 
             val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
@@ -424,21 +576,30 @@ class UsageTrackerService : Service() {
 
                 if (dateKey == today) continue
 
+                val withinEvents = daysAgo < EVENT_RETENTION_DAYS
+
                 try {
                     val docRef = ref.collection("days").document(dateKey)
-                    if (!forceOverwrite) {
-                        try {
-                            val snap = Tasks.await(docRef.get())
-                            if (snap.exists()) {
-                                val uploadedByJob = snap.getBoolean("uploadedByJob") ?: false
-                                val timestamp = snap.getLong("timestamp") ?: 0L
-                                val isRecent = timestamp > (System.currentTimeMillis() - 3 * 24 * 60 * 60 * 1000)
-                                if (uploadedByJob && isRecent) continue
+                    var skip = false
+                    try {
+                        val snap = Tasks.await(docRef.get())
+                        if (snap.exists()) {
+                            val src = snap.getString("dataSource") ?: ""
+                            val ver = snap.getLong("algoVersion") ?: 1L
+                            when {
+                                // Exact event-based data that Android no longer has events for:
+                                // NEVER replace it with the coarse usageStats estimate.
+                                src == "events" && !withinEvents -> skip = true
+                                // Already computed with the current algorithm, day is complete.
+                                src == "events" && ver >= ALGO_VERSION && daysAgo >= 2 -> skip = true
+                                !forceOverwrite && ver >= ALGO_VERSION -> skip = true
                             }
-                        } catch (e: Exception) {}
-                    }
-                    val json = buildUsageJsonForWindow(context, dayStart, dayEnd)
-                    val payload = buildPayload(userEmail, json, null, null, null, null, true)
+                        }
+                    } catch (e: Exception) {}
+                    if (skip) continue
+
+                    val json = buildUsageJsonForWindow(context, dayStart, dayEnd, updateEnforcer = false)
+                    val payload = buildPayload(userEmail, userName, json, null, null, null, null, true)
                     Tasks.await<Void>(docRef.set(payload))
                 } catch (e: Exception) {}
             }
@@ -464,30 +625,42 @@ class UsageTrackerService : Service() {
             return Pair(dayStart, minOf(dayStart + 86_400_000L, System.currentTimeMillis()))
         }
 
+        private val liveCache = ConcurrentHashMap<String, Pair<Long, Int>>()
+
+        /**
+         * Live minutes used today by one package, computed from the same engine as the
+         * dashboard (so the timer limit and the dashboard always agree). Cached ~1s.
+         * Minutes are floored from exact milliseconds, so "30 min" is reached at exactly 30:00.
+         */
+        fun getTodayUsageMinutesForPackage(context: Context, pkg: String): Int {
+            val now = System.currentTimeMillis()
+            liveCache[pkg]?.let { if (now - it.first < 1000L) return it.second }
+            val ms = try {
+                computeUsage(context, startOfTodayMs(), now).raw
+                    .filter { it.pkg == pkg }
+                    .fold(0L) { a, s -> a + (s.end - s.start) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error computing live usage for $pkg: ${e.message}")
+                0L
+            }
+            val mins = (ms / 60_000L).toInt()
+            liveCache[pkg] = Pair(now, mins)
+            return mins
+        }
+
         fun checkAndEnforceTimer(context: Context, pkg: String) {
             AppTimerEnforcer.refreshCache(context)
 
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val endTime = System.currentTimeMillis()
-            val startTime = endTime - 2000L
+            val currentFg = currentForeground(context)
 
-            var currentFg: String? = null
-            try {
-                val events = usm.queryEvents(startTime, endTime)
-                val event = UsageEvents.Event()
-                while (events.hasNextEvent()) {
-                    events.getNextEvent(event)
-                    if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                        currentFg = event.packageName
-                    }
+            if (currentFg == pkg) {
+                liveCache.remove(pkg)
+                val liveMins = getTodayUsageMinutesForPackage(context, pkg)
+                AppTimerEnforcer.updateUsage(pkg, liveMins)
+                if (AppTimerEnforcer.isOverLimit(pkg)) {
+                    Log.w(TAG, "⏰ Immediate enforcement: blocking $pkg")
+                    AppTimerEnforcer.blockApp(pkg)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "✗ Error checking current foreground: ${e.message}")
-            }
-
-            if (currentFg == pkg && AppTimerEnforcer.isOverLimit(pkg)) {
-                Log.w(TAG, "⏰ Immediate enforcement: blocking $pkg")
-                AppTimerEnforcer.blockApp(pkg)
             }
         }
 
@@ -500,7 +673,7 @@ class UsageTrackerService : Service() {
                         } else {
                             Thread {
                                 try {
-                                    val jsonRes = doUpload(context, isEndOfDay = false) ?: buildUsageJsonForWindow(context, startOfTodayMs(), System.currentTimeMillis())
+                                    val jsonRes = doUpload(context, isEndOfDay = false) ?: buildUsageJsonForWindow(context, startOfTodayMs(), System.currentTimeMillis(), updateEnforcer = true)
                                     Handler(Looper.getMainLooper()).post { result.success(jsonRes.toString()) }
                                 } catch (e: Exception) {
                                     Handler(Looper.getMainLooper()).post { result.error("ERROR", e.message, null) }
@@ -548,22 +721,25 @@ class UsageTrackerService : Service() {
                         if (!hasUsagePermission(context)) {
                             result.error("PERMISSION_DENIED", "Usage Access not granted", null)
                         } else {
-                            try {
-                                val days = mutableListOf<String>()
-                                val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-                                for (ago in 0..29) {
-                                    val cal = Calendar.getInstance().also { it.add(Calendar.DAY_OF_YEAR, -ago) }
-                                    val dayStart = cal.apply {
-                                        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-                                    }.timeInMillis
-                                    val dayEnd = if (ago == 0) System.currentTimeMillis() else minOf(dayStart + 86_400_000L, System.currentTimeMillis())
-                                    val map = getUsageMapForWindowStatic(context, dayStart, dayEnd)
-                                    if (map.any { it.value >= MIN_REPORT_MS } || ago == 0) days.add(fmt.format(Date(dayStart)))
+                            Thread {
+                                try {
+                                    val days = mutableListOf<String>()
+                                    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                                    for (ago in 0..29) {
+                                        val cal = Calendar.getInstance().also { it.add(Calendar.DAY_OF_YEAR, -ago) }
+                                        val dayStart = cal.apply {
+                                            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                                        }.timeInMillis
+                                        val dayEnd = if (ago == 0) System.currentTimeMillis() else minOf(dayStart + 86_400_000L, System.currentTimeMillis())
+                                        val map = getUsageMapForWindowStatic(context, dayStart, dayEnd)
+                                        if (map.isNotEmpty() || ago == 0) days.add(fmt.format(Date(dayStart)))
+                                    }
+                                    val out = org.json.JSONArray(days).toString()
+                                    Handler(Looper.getMainLooper()).post { result.success(out) }
+                                } catch (e: Exception) {
+                                    Handler(Looper.getMainLooper()).post { result.error("ERROR", e.message, null) }
                                 }
-                                result.success(org.json.JSONArray(days).toString())
-                            } catch (e: Exception) {
-                                result.error("ERROR", e.message, null)
-                            }
+                            }.start()
                         }
                     }
                     "requestBatteryExemption" -> {
@@ -663,156 +839,99 @@ class UsageTrackerService : Service() {
                             result.success(null)
                         }
                     }
+                    "isAccessibilityServiceEnabled" -> {
+                        result.success(isAccessibilityServiceEnabled(context))
+                    }
+                    "openAccessibilitySettings" -> {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                            result.success(null)
+                        } catch (e: Exception) { result.error("ERROR", e.message, null) }
+                    }
                     else -> result.notImplemented()
                 }
             }
         }
 
-        fun buildUsageJsonForWindow(context: Context, windowStart: Long, windowEnd: Long): JSONObject {
-            val usageMap = mutableMapOf<String, Long>()
-            val launchMap = mutableMapOf<String, Int>()
-            val hourlyBreakdown = JSONObject()
-            for (i in 0..23) hourlyBreakdown.put(String.format(Locale.getDefault(), "%02d:00", i), 0L)
-
+        /**
+         * @param updateEnforcer true ONLY when this window is "today up to now". Past days and the
+         *   00:00-06:00 sleep window must never overwrite the live timer usage.
+         */
+        fun buildUsageJsonForWindow(
+            context: Context, windowStart: Long, windowEnd: Long, updateEnforcer: Boolean = false
+        ): JSONObject {
             val daysAgo = ((System.currentTimeMillis() - windowStart) / 86_400_000L).toInt()
             val windowDurMs = windowEnd - windowStart
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            var dataSource = "events"
+            val hourlyMs = LongArray(24)
+            var usageMap: Map<String, Long>
+            var launchMap: Map<String, Int> = emptyMap()
+            var continuousMap: Map<String, Int> = emptyMap()
             var pickups = 0
+            var dataSource: String
+            var lateNight = 0
 
+            var eventResult: UsageResult? = null
             if (daysAgo < EVENT_RETENTION_DAYS) {
+                val r = computeUsage(context, windowStart, windowEnd)
+                // Diagnostic comparison only: UsageStats is bucket-based and may not represent
+                // an exact partial-day window. Never use it to silently adjust event totals.
+                val eventMap = r.usageMap()
+                val statsMap = usageMapViaStats(context, windowStart, windowEnd)
+                val allPackages = (eventMap.keys + statsMap.keys).toSortedSet()
+                val eventTotal = eventMap.values.sum()
+                val statsTotal = statsMap.values.sum()
+                Log.d(TAG, "USAGE_DIAGNOSTIC windowStart=$windowStart windowEnd=$windowEnd " +
+                        "source=events eventTotalMs=$eventTotal statsBucketTotalMs=$statsTotal " +
+                        "eventPackages=${eventMap.size} statsPackages=${statsMap.size}")
+                allPackages.forEach { pkg ->
+                    val eventMs = eventMap[pkg] ?: 0L
+                    val statsMs = statsMap[pkg] ?: 0L
+                    val deltaMs = eventMs - statsMs
+                    if (kotlin.math.abs(deltaMs) >= 60_000L) {
+                        Log.d(TAG, "USAGE_DIAGNOSTIC_APP package=$pkg " +
+                                "eventsMs=$eventMs statsBucketMs=$statsMs deltaMs=$deltaMs")
+                    }
+                }
+                // Android may already have dropped the events -> fall back to daily stats.
+                // Preserve the existing source-selection behavior while collecting diagnostics.
+                if (r.raw.isNotEmpty() || daysAgo == 0) eventResult = r
+            }
+
+            if (eventResult != null) {
+                val r = eventResult
                 dataSource = "events"
-                val queryStart = windowStart - 86_400_000L
-                val iter = usm.queryEvents(queryStart, windowEnd)
-                val event = UsageEvents.Event()
-                val lastFg = mutableMapOf<String, Long>()
-                val cal = Calendar.getInstance()
-                var lastPickupTime = 0L
-
-                while (iter.hasNextEvent()) {
-                    iter.getNextEvent(event)
-
-                    if (event.timeStamp in windowStart..windowEnd) {
-                        if (event.eventType == UsageEvents.Event.KEYGUARD_HIDDEN || event.eventType == 15) {
-                            if (event.timeStamp - lastPickupTime > 10000L) {
-                                pickups++
-                                lastPickupTime = event.timeStamp
-                            }
-                        }
-                    }
-
-                    val pkg = event.packageName ?: continue
-                    if (pkg in EXCLUDED_PACKAGES) { lastFg.remove(pkg); continue }
-
-                    when (event.eventType) {
-                        UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                            lastFg.forEach { (activePkg, fgStart) ->
-                                val overlapStart = maxOf(fgStart, windowStart)
-                                val overlapEnd = minOf(event.timeStamp, windowEnd)
-                                if (overlapEnd > overlapStart) {
-                                    val ms = overlapEnd - overlapStart
-                                    usageMap[activePkg] = (usageMap[activePkg] ?: 0L) + ms
-                                    cal.timeInMillis = overlapStart
-                                    val hourKey = String.format(Locale.getDefault(), "%02d:00", cal.get(Calendar.HOUR_OF_DAY))
-                                    hourlyBreakdown.put(hourKey, hourlyBreakdown.optLong(hourKey) + (ms / 60_000L))
-                                }
-                            }
-                            lastFg.clear()
-                            lastFg[pkg] = event.timeStamp
-                            if (event.timeStamp >= windowStart) launchMap[pkg] = (launchMap[pkg] ?: 0) + 1
-                        }
-                        UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                            val fgStart = lastFg.remove(pkg)
-                            if (fgStart != null) {
-                                val overlapStart = maxOf(fgStart, windowStart)
-                                val overlapEnd = minOf(event.timeStamp, windowEnd)
-                                if (overlapEnd > overlapStart) {
-                                    val ms = overlapEnd - overlapStart
-                                    usageMap[pkg] = (usageMap[pkg] ?: 0L) + ms
-                                    cal.timeInMillis = overlapStart
-                                    val hourKey = String.format(Locale.getDefault(), "%02d:00", cal.get(Calendar.HOUR_OF_DAY))
-                                    hourlyBreakdown.put(hourKey, hourlyBreakdown.optLong(hourKey) + (ms / 60_000L))
-                                }
-                            }
-                        }
-                        UsageEvents.Event.KEYGUARD_SHOWN -> {
-                            lastFg.forEach { (activePkg, fgStart) ->
-                                if (activePkg in EXCLUDED_PACKAGES) return@forEach
-                                val overlapStart = maxOf(fgStart, windowStart)
-                                val overlapEnd = minOf(event.timeStamp, windowEnd)
-                                if (overlapEnd > overlapStart) {
-                                    val ms = overlapEnd - overlapStart
-                                    usageMap[activePkg] = (usageMap[activePkg] ?: 0L) + ms
-                                }
-                            }
-                            lastFg.clear()
-                        }
-                    }
-                }
-
-                lastFg.forEach { (pkg, fgStart) ->
-                    if (pkg in EXCLUDED_PACKAGES) return@forEach
-                    if (fgStart >= windowStart) {
-                        val overlapStart = fgStart
-                        val maxSessionSanityCap = 20 * 60 * 1000L
-                        val overlapEnd = minOf(fgStart + maxSessionSanityCap, windowEnd)
-                        if (overlapEnd > overlapStart) {
-                            val ms = overlapEnd - overlapStart
-                            usageMap[pkg] = (usageMap[pkg] ?: 0L) + ms
-                            cal.timeInMillis = overlapStart
-                            val hourKey = String.format(Locale.getDefault(), "%02d:00", cal.get(Calendar.HOUR_OF_DAY))
-                            hourlyBreakdown.put(hourKey, hourlyBreakdown.optLong(hourKey) + (ms / 60_000L))
-                        }
-                    }
-                }
-                lastFg.clear()
-
+                usageMap = r.usageMap()
+                addHourly(hourlyMs, r.raw)
+                launchMap = r.merged(SESSION_GAP_MS).groupingBy { it.pkg }.eachCount()
+                continuousMap = continuousFrom(r)
+                pickups = r.pickups
+                lateNight = getLateNightMinutesStatic(context, windowStart)
             } else {
+                // Coarse fallback. We do NOT fabricate an hourly breakdown or pickups here.
                 dataSource = "usageStats"
-                val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, windowStart - 1000, windowEnd + 1000)
-                stats?.forEach { stat ->
-                    val pkg = stat.packageName ?: return@forEach
-                    if (pkg in EXCLUDED_PACKAGES) return@forEach
-                    val rawMs = stat.totalTimeInForeground
-                    if (rawMs >= MIN_REPORT_MS) {
-                        usageMap[pkg] = rawMs.coerceAtMost(windowDurMs)
-                        try {
-                            val field = stat.javaClass.getDeclaredField("mLaunchCount")
-                            field.isAccessible = true
-                            val launchCount = field.getInt(stat)
-                            if (launchCount > 0) launchMap[pkg] = launchCount
-                        } catch (_: Exception) {}
-                    }
-                }
-                val systemicTotalMins = usageMap.values.sum() / 60_000L
-                if (systemicTotalMins > 0) {
-                    val distHours = intArrayOf(9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22)
-                    val share = systemicTotalMins / distHours.size
-                    distHours.forEach { h -> hourlyBreakdown.put(String.format(Locale.getDefault(), "%02d:00", h), share) }
-                }
-                pickups = (usageMap.values.sum() / 900_000L).toInt().coerceAtLeast(2)
+                usageMap = usageMapViaStats(context, windowStart, windowEnd)
+                pickups = 0
             }
 
-            var cleanMap = usageMap.filter { it.value >= MIN_REPORT_MS }
+            val cleanMap = usageMap.filter { it.value >= MIN_REPORT_MS }
             val totalMs = cleanMap.values.sum()
-            val effectiveCap = minOf(MAX_TOTAL_MS, windowDurMs)
-            if (totalMs > effectiveCap && totalMs > 0L) {
-                val scale = effectiveCap.toDouble() / totalMs.toDouble()
-                cleanMap = cleanMap.mapValues { (_, ms) -> (ms * scale).toLong().coerceAtLeast(0L) }.filter { it.value >= MIN_REPORT_MS }
+
+            if (updateEnforcer) {
+                cleanMap.forEach { (pkg, ms) ->
+                    AppTimerEnforcer.updateUsage(pkg, (ms / 60_000L).toInt())
+                }
             }
 
-            cleanMap.forEach { (pkg, ms) ->
-                AppTimerEnforcer.updateUsage(pkg, (ms / 60_000L).toInt())
-            }
-
-            val focusMins = getFocusMinutesStatic(context, windowStart, windowEnd)
-            val lateNight = getLateNightMinutesStatic(context, windowStart)
-            val continuousMap = getContinuousUsageMapStatic(context, windowStart, windowEnd)
+            // "Focus" = time in the window the phone was NOT being used.
+            val focusMins = ((windowDurMs - totalMs).coerceAtLeast(0L)) / 60_000L
 
             val dateLabel = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(windowStart))
             val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             val report = buildReportStringStatic(context, cleanMap, dateLabel, timeLabel)
-            val totalMins = cleanMap.values.sum() / 60_000L
+            val totalMins = totalMs / 60_000L
+
+            val hourlyJson = JSONObject()
+            for (i in 0..23) hourlyJson.put(String.format(Locale.getDefault(), "%02d:00", i), Math.round(hourlyMs[i] / 60_000.0))
 
             val iconMapJson = JSONObject()
             val appsJson = JSONObject()
@@ -821,27 +940,23 @@ class UsageTrackerService : Service() {
             cleanMap.entries.sortedByDescending { it.value }.forEach { entry ->
                 val pkg = entry.key
                 val ms = entry.value
-                val mins = Math.round(ms / 60_000.0).toLong()
+                val appNode = JSONObject()
+                appNode.put("packageName", pkg)
+                appNode.put("displayName", appNameStatic(context, pkg))
+                appNode.put("durationMins", ms / 60_000L)
+                appNode.put("durationSecs", ms / 1000L)
+                appNode.put("launches", launchMap[pkg] ?: 1)
+                appsJson.put(pkg, appNode)
 
-                if (mins > 0) {
-                    val appNode = JSONObject()
-                    appNode.put("packageName", pkg)
-                    appNode.put("displayName", appNameStatic(context, pkg))
-                    appNode.put("durationMins", mins)
-                    appNode.put("launches", launchMap[pkg] ?: 1)
-                    appsJson.put(pkg, appNode)
-
-                    if (iconBytes < MAX_ICONS_BYTES) {
-                        val b64 = getAppIconBase64Static(context, pkg)
-                        if (b64.isNotEmpty()) {
-                            iconBytes += b64.length
-                            iconMapJson.put(pkg, b64)
-                        }
+                if (iconBytes < MAX_ICONS_BYTES) {
+                    val b64 = getAppIconBase64Static(context, pkg)
+                    if (b64.isNotEmpty()) {
+                        iconBytes += b64.length
+                        iconMapJson.put(pkg, b64)
                     }
                 }
             }
 
-            val actualAppCount = appsJson.length()
             val continuousJson = JSONObject()
             continuousMap.forEach { (pkg, mins) -> continuousJson.put(pkg, mins) }
 
@@ -849,10 +964,11 @@ class UsageTrackerService : Service() {
                 put("report", report)
                 put("updatedAt", "$dateLabel $timeLabel")
                 put("apps", appsJson)
-                put("hourlyBreakdown", hourlyBreakdown)
+                put("hourlyBreakdown", hourlyJson)
                 put("icons", iconMapJson)
                 put("totalMins", totalMins)
-                put("appCount", actualAppCount)
+                put("totalSecs", totalMs / 1000L)
+                put("appCount", appsJson.length())
                 put("focusMinutes", focusMins)
                 put("pickups", pickups)
                 put("screenTimeStatus", computeScreenTimeStatusStatic(totalMins.toInt()))
@@ -863,7 +979,8 @@ class UsageTrackerService : Service() {
             }
         }
 
-        fun buildTodayUsageJson(context: Context): JSONObject = buildUsageJsonForWindow(context, startOfTodayMs(), System.currentTimeMillis())
+        fun buildTodayUsageJson(context: Context): JSONObject =
+            buildUsageJsonForWindow(context, startOfTodayMs(), System.currentTimeMillis(), updateEnforcer = true)
 
         fun getMidnightWindow(): Pair<Long, Long> {
             val cal = Calendar.getInstance().apply {
@@ -886,7 +1003,7 @@ class UsageTrackerService : Service() {
                     put("windowLabel", "12:00 AM – ${SLEEP_WINDOW_END_HOUR}:00 AM")
                 }
             }
-            val base = buildUsageJsonForWindow(context, windowStart, windowEnd)
+            val base = buildUsageJsonForWindow(context, windowStart, windowEnd, updateEnforcer = false)
             val totalMins = base.optLong("totalMins", 0L)
             base.put("sleepImpactStatus", computeSleepImpactStatusStatic(totalMins.toInt()))
             val endLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(windowEnd))
@@ -906,7 +1023,7 @@ class UsageTrackerService : Service() {
             val usageTimes = mutableMapOf<String, MutableList<String>>()
 
             try {
-                val events = usm.queryEvents(windowStart - 86_400_000L, windowEnd)
+                val events = usm.queryEvents(windowStart, windowEnd)
                 val event = UsageEvents.Event()
                 val cal = Calendar.getInstance()
 
@@ -919,9 +1036,7 @@ class UsageTrackerService : Service() {
                         cal.timeInMillis = event.timeStamp
                         val hourKey = String.format(Locale.getDefault(), "%02d:00", cal.get(Calendar.HOUR_OF_DAY))
                         if (!usageTimes.containsKey(pkg)) usageTimes[pkg] = mutableListOf()
-                        if (!usageTimes[pkg]!!.contains(hourKey)) {
-                            usageTimes[pkg]!!.add(hourKey)
-                        }
+                        if (!usageTimes[pkg]!!.contains(hourKey)) usageTimes[pkg]!!.add(hourKey)
                     }
                 }
             } catch (e: Exception) {
@@ -954,7 +1069,6 @@ class UsageTrackerService : Service() {
                         } catch (e: Exception) {
                             Log.d(TAG, "Could not load icon for $pkg: ${e.message}")
                         }
-
                         overusedApps.add(appMap)
                     }
                 }
@@ -974,7 +1088,6 @@ class UsageTrackerService : Service() {
                 @Suppress("UNCHECKED_CAST")
                 (app["usageTimes"] as List<String>).forEach { timesArray.put(it) }
                 appJson.put("usageTimes", timesArray)
-
                 appsArray.put(appJson)
             }
 
@@ -1041,268 +1154,16 @@ class UsageTrackerService : Service() {
             return JSONObject().put("apps", appsArray)
         }
 
-        fun getUsageMapForWindowStatic(context: Context, windowStart: Long, windowEnd: Long): Map<String, Long> {
-            val daysAgo = ((System.currentTimeMillis() - windowStart) / 86_400_000L).toInt()
-            val windowDurMs = windowEnd - windowStart
-            return if (daysAgo < EVENT_RETENTION_DAYS) {
-                getUsageMapViaEvents(context, windowStart, minOf(windowEnd, System.currentTimeMillis()), windowDurMs)
-            } else {
-                getUsageMapViaUsageStats(context, windowStart, windowEnd, windowDurMs)
-            }
-        }
-
-        private fun getUsageMapViaEvents(context: Context, windowStart: Long, capEnd: Long, windowDurMs: Long): Map<String, Long> {
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val replayMap = mutableMapOf<String, Long>()
-            val lastFg = mutableMapOf<String, Long>()
-            try {
-                val iter = usm.queryEvents(windowStart - 86_400_000L, capEnd)
-                val event = UsageEvents.Event()
-                while (iter.hasNextEvent()) {
-                    iter.getNextEvent(event)
-                    val pkg = event.packageName ?: continue
-                    if (pkg in EXCLUDED_PACKAGES) continue
-                    when (event.eventType) {
-                        UsageEvents.Event.MOVE_TO_FOREGROUND -> lastFg[pkg] = event.timeStamp
-                        UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                            val fgStart = lastFg.remove(pkg)
-                            if (fgStart != null) {
-                                val overlapStart = maxOf(fgStart, windowStart)
-                                val overlapEnd = minOf(event.timeStamp, capEnd)
-                                if (overlapEnd > overlapStart) {
-                                    val ms = overlapEnd - overlapStart
-                                    val cur = replayMap[pkg] ?: 0L
-                                    replayMap[pkg] = (cur + ms).coerceAtMost(windowDurMs)
-                                }
-                            }
-                        }
-                    }
-                }
-                lastFg.forEach { (pkg, fgStart) ->
-                    val overlapStart = maxOf(fgStart, windowStart)
-                    val overlapEnd = capEnd
-                    if (overlapEnd > overlapStart) {
-                        val ms = overlapEnd - overlapStart
-                        val cur = replayMap[pkg] ?: 0L
-                        replayMap[pkg] = (cur + ms).coerceAtMost(windowDurMs)
-                    }
-                }
-            } catch (e: Exception) {}
-            val result = replayMap.filter { (_, ms) -> ms >= MIN_REPORT_MS }
-            return applySanityCapIfNeeded(result, windowDurMs)
-        }
-
-        private fun getUsageMapViaUsageStats(context: Context, windowStart: Long, windowEnd: Long, windowDurMs: Long): Map<String, Long> {
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val result = mutableMapOf<String, Long>()
-            try {
-                val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, windowStart - 1, windowEnd + 1)
-                stats?.forEach { stat ->
-                    val pkg = stat.packageName ?: return@forEach
-                    if (pkg in EXCLUDED_PACKAGES) return@forEach
-                    val rawMs = stat.totalTimeInForeground
-                    if (rawMs >= MIN_REPORT_MS) { result[pkg] = rawMs.coerceAtMost(windowDurMs) }
-                }
-            } catch (e: Exception) {}
-            val filtered = result.filter { (_, ms) -> ms >= MIN_REPORT_MS }
-            val marked = filtered.toMutableMap()
-            marked["__source__"] = 1L
-            return applySanityCapIfNeeded(marked, windowDurMs)
-        }
-
-        private fun applySanityCapIfNeeded(map: Map<String, Long>, windowDurMs: Long): Map<String, Long> {
-            val dataEntries = map.filter { it.key != "__source__" }
-            val totalMs = dataEntries.values.sum()
-            val effectiveCap = minOf(MAX_TOTAL_MS, windowDurMs)
-            return if (totalMs > effectiveCap && totalMs > 0L) {
-                val scale = effectiveCap.toDouble() / totalMs.toDouble()
-                val scaled = dataEntries.mapValues { (_, ms) -> (ms * scale).toLong().coerceAtLeast(0L) }.filter { it.value >= MIN_REPORT_MS }.toMutableMap()
-                if (map.containsKey("__source__")) scaled["__source__"] = 1L
-                scaled
-            } else map
-        }
-
-        private fun getFocusMinutesStatic(context: Context, windowStart: Long, windowEnd: Long): Long {
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val events = usm.queryEvents(windowStart - 86_400_000L, windowEnd)
-            val event = UsageEvents.Event()
-            val lastFg = mutableMapOf<String, Long>()
-            val intervals = mutableListOf<Pair<Long, Long>>()
-
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                val pkg = event.packageName ?: continue
-                if (pkg in EXCLUDED_PACKAGES) { lastFg.remove(pkg); continue }
-                when (event.eventType) {
-                    UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                        lastFg.forEach { (_, start) ->
-                            val overlapStart = maxOf(start, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart) intervals.add(Pair(overlapStart, overlapEnd))
-                        }
-                        lastFg.clear()
-                        lastFg[pkg] = event.timeStamp
-                    }
-                    UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                        val start = lastFg.remove(pkg)
-                        if (start != null) {
-                            val overlapStart = maxOf(start, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart) intervals.add(Pair(overlapStart, overlapEnd))
-                        }
-                    }
-                    UsageEvents.Event.KEYGUARD_SHOWN -> {
-                        lastFg.forEach { (_, start) ->
-                            val overlapStart = maxOf(start, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart) intervals.add(Pair(overlapStart, overlapEnd))
-                        }
-                        lastFg.clear()
-                    }
-                }
-            }
-            lastFg.forEach { (_, start) ->
-                val overlapStart = maxOf(start, windowStart)
-                val maxSessionSanityCap = 20 * 60 * 1000L
-                val overlapEnd = minOf(start + maxSessionSanityCap, windowEnd)
-                if (overlapEnd > overlapStart) intervals.add(Pair(overlapStart, overlapEnd))
-            }
-            lastFg.clear()
-
-            if (intervals.isEmpty()) return (windowEnd - windowStart) / 60_000L
-            val sorted = intervals.sortedBy { it.first }
-            var covered = 0L
-            var curStart = sorted[0].first
-            var curEnd = sorted[0].second
-            for (i in 1 until sorted.size) {
-                val (s, e) = sorted[i]
-                if (s <= curEnd) curEnd = maxOf(curEnd, e)
-                else { covered += curEnd - curStart; curStart = s; curEnd = e }
-            }
-            covered += curEnd - curStart
-            return ((windowEnd - windowStart - covered).coerceAtLeast(0L)) / 60_000L
-        }
-
         private fun getLateNightMinutesStatic(context: Context, dayStart: Long): Int {
             val cal = Calendar.getInstance().apply {
                 timeInMillis = dayStart
                 set(Calendar.HOUR_OF_DAY, 22); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
             }
-            val windowStart = cal.timeInMillis
-            val windowEnd = minOf(windowStart + 3 * 60 * 60 * 1000L, System.currentTimeMillis())
-            if (windowEnd <= windowStart) return 0
-
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val events = usm.queryEvents(windowStart, windowEnd)
-            val event = UsageEvents.Event()
-            val lastFg = mutableMapOf<String, Long>()
-            var totalMs = 0L
-
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                val pkg = event.packageName ?: continue
-                if (pkg in EXCLUDED_PACKAGES) { lastFg.remove(pkg); continue }
-                when (event.eventType) {
-                    UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                        lastFg.clear()
-                        lastFg[pkg] = event.timeStamp
-                    }
-                    UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                        val start = lastFg.remove(pkg)
-                        if (start != null) {
-                            val ms = event.timeStamp - start
-                            if (ms > MIN_SESSION_MS) totalMs += ms
-                        }
-                    }
-                    UsageEvents.Event.KEYGUARD_SHOWN -> {
-                        lastFg.forEach { (_, start) ->
-                            val ms = event.timeStamp - start
-                            if (ms > MIN_SESSION_MS) totalMs += ms
-                        }
-                        lastFg.clear()
-                    }
-                }
-            }
-            lastFg.forEach { (_, start) ->
-                val maxSessionSanityCap = 20 * 60 * 1000L
-                val endCap = minOf(start + maxSessionSanityCap, windowEnd)
-                val ms = endCap - start
-                if (ms > MIN_SESSION_MS) totalMs += ms
-            }
-            lastFg.clear()
-            return (totalMs / 60_000L).toInt()
-        }
-
-        private fun getContinuousUsageMapStatic(context: Context, windowStart: Long, windowEnd: Long): Map<String, Int> {
-            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val events = usm.queryEvents(windowStart - 86_400_000L, windowEnd)
-            val event = UsageEvents.Event()
-            val sessions = mutableMapOf<String, MutableList<Pair<Long, Long>>>()
-            val lastFg = mutableMapOf<String, Long>()
-
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                val pkg = event.packageName ?: continue
-                if (pkg in EXCLUDED_PACKAGES) { lastFg.remove(pkg); continue }
-                when (event.eventType) {
-                    UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                        lastFg.forEach { (activePkg, start) ->
-                            val overlapStart = maxOf(start, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart)
-                                sessions.getOrPut(activePkg) { mutableListOf() }.add(Pair(overlapStart, overlapEnd))
-                        }
-                        lastFg.clear()
-                        lastFg[pkg] = event.timeStamp
-                    }
-                    UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                        val start = lastFg.remove(pkg)
-                        if (start != null) {
-                            val overlapStart = maxOf(start, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart)
-                                sessions.getOrPut(pkg) { mutableListOf() }.add(Pair(overlapStart, overlapEnd))
-                        }
-                    }
-                    UsageEvents.Event.KEYGUARD_SHOWN -> {
-                        lastFg.forEach { (activePkg, fgStart) ->
-                            if (activePkg in EXCLUDED_PACKAGES) return@forEach
-                            val overlapStart = maxOf(fgStart, windowStart)
-                            val overlapEnd = minOf(event.timeStamp, windowEnd)
-                            if (overlapEnd > overlapStart)
-                                sessions.getOrPut(activePkg) { mutableListOf() }.add(Pair(overlapStart, overlapEnd))
-                        }
-                        lastFg.clear()
-                    }
-                }
-            }
-            lastFg.forEach { (pkg, start) ->
-                if (pkg in EXCLUDED_PACKAGES) return@forEach
-                val overlapStart = maxOf(start, windowStart)
-                val maxSessionSanityCap = 20 * 60 * 1000L
-                val overlapEnd = minOf(start + maxSessionSanityCap, windowEnd)
-                if (overlapEnd > overlapStart)
-                    sessions.getOrPut(pkg) { mutableListOf() }.add(Pair(overlapStart, overlapEnd))
-            }
-            lastFg.clear()
-
-            val result = mutableMapOf<String, Int>()
-            sessions.forEach { (pkg, rawSessions) ->
-                val sorted = rawSessions.sortedBy { it.first }
-                if (sorted.isEmpty()) return@forEach
-                val merged = mutableListOf<Pair<Long, Long>>()
-                var curStart = sorted[0].first
-                var curEnd = sorted[0].second
-                for (i in 1 until sorted.size) {
-                    val (s, e) = sorted[i]
-                    if (s <= curEnd) curEnd = maxOf(curEnd, e)
-                    else { merged.add(Pair(curStart, curEnd)); curStart = s; curEnd = e }
-                }
-                merged.add(Pair(curStart, curEnd))
-                val maxMins = merged.maxOf { (it.second - it.first) / 60_000L }.toInt()
-                if (maxMins >= CONTINUOUS_ALERT_MINS) result[pkg] = maxMins
-            }
-            return result
+            val ws = cal.timeInMillis
+            val we = minOf(ws + 3 * 60 * 60 * 1000L, System.currentTimeMillis())
+            if (we <= ws) return 0
+            val ms = computeUsage(context, ws, we).raw.fold(0L) { a, s -> a + (s.end - s.start) }
+            return (ms / 60_000L).toInt()
         }
 
         private fun buildReportStringStatic(context: Context, usageMap: Map<String, Long>, dateLabel: String, timeLabel: String): String {
@@ -1342,13 +1203,20 @@ class UsageTrackerService : Service() {
         }
 
         const val MAX_ICONS_BYTES = 700_000
+
+        // Icons are encoded once per package (was re-encoded for every app on every 30s upload).
+        private val iconCache = ConcurrentHashMap<String, String>()
+
         fun getAppIconBase64Static(context: Context, pkg: String): String {
+            iconCache[pkg]?.let { return it }
             val ctx = android.view.ContextThemeWrapper(context.applicationContext, android.R.style.Theme_DeviceDefault)
             val bmp = fetchIconBitmap(ctx, ctx.packageManager, pkg) ?: return ""
             return try {
                 val bos = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.PNG, 0, bos)
-                Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                val b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                if (b64.isNotEmpty()) iconCache[pkg] = b64
+                b64
             } catch (e: Exception) { "" }
         }
 
@@ -1378,9 +1246,14 @@ class UsageTrackerService : Service() {
             return bmp
         }
 
+        /** "1h 05m" style >= 1h, "12m" >= 1 min, "45s" below one minute (parsed by the dashboard). */
         private fun formatDurationStatic(ms: Long): String {
             val m = ms / 60_000L
-            return if (m >= 60) "${m / 60}h ${m % 60}m" else "${m}m"
+            return when {
+                m >= 60 -> "${m / 60}h ${m % 60}m"
+                m >= 1 -> "${m}m"
+                else -> "${maxOf(1L, ms / 1000L)}s"
+            }
         }
 
         fun computeScreenTimeStatusStatic(totalMins: Int) = when {
@@ -1460,27 +1333,16 @@ class UsageTrackerService : Service() {
     private val enforceTimerRunnable = object : Runnable {
         override fun run() {
             try {
-                val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-                val endTime = System.currentTimeMillis()
-                val startTime = endTime - 2000L
+                // Stateful tracker: correct even when the app has been in front for a long time.
+                val currentForegroundApp = currentForeground(applicationContext)
 
-                val usageEvents = usm.queryEvents(startTime, endTime)
-                val event = UsageEvents.Event()
-                var lastForegroundApp: String? = null
-                var lastForegroundTime = 0L
-
-                while (usageEvents.hasNextEvent()) {
-                    usageEvents.getNextEvent(event)
-                    if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                        lastForegroundApp = event.packageName
-                        lastForegroundTime = event.timeStamp
-                    }
-                }
-
-                val currentForegroundApp = lastForegroundApp
-
-                if (currentForegroundApp != null && !currentForegroundApp.isEmpty()) {
+                if (!currentForegroundApp.isNullOrEmpty()) {
                     AppTimerEnforcer.setForegroundPackage(currentForegroundApp)
+
+                    if (AppTimerEnforcer.getTimerForApp(currentForegroundApp) != null) {
+                        val liveMins = getTodayUsageMinutesForPackage(applicationContext, currentForegroundApp)
+                        AppTimerEnforcer.updateUsage(currentForegroundApp, liveMins)
+                    }
 
                     if (AppTimerEnforcer.isOverLimit(currentForegroundApp)) {
                         if (!AppTimerEnforcer.isPackageBlocked(currentForegroundApp)) {
@@ -1497,6 +1359,13 @@ class UsageTrackerService : Service() {
                 } else {
                     val lastKnownApp = AppTimerEnforcer.getForegroundPackage()
                     if (lastKnownApp != null && AppTimerEnforcer.isPackageBlocked(lastKnownApp)) {
+                        // Recompute live usage even though the app isn't in front right now —
+                        // otherwise the cached value freezes and a midnight reset (or the user
+                        // turning the timer off) never clears the block.
+                        if (AppTimerEnforcer.getTimerForApp(lastKnownApp) != null) {
+                            val liveMins = getTodayUsageMinutesForPackage(applicationContext, lastKnownApp)
+                            AppTimerEnforcer.updateUsage(lastKnownApp, liveMins)
+                        }
                         if (AppTimerEnforcer.isOverLimit(lastKnownApp)) {
                             Log.d(TAG, "✓ Maintaining overlay for $lastKnownApp (still over limit)")
                         } else {
@@ -1511,7 +1380,7 @@ class UsageTrackerService : Service() {
                 Log.e(TAG, "✗ Error in timer enforcement loop: ${e.message}")
             }
 
-            handler.postDelayed(this, 100L)
+            handler.postDelayed(this, 250L)
         }
     }
 
@@ -1528,12 +1397,17 @@ class UsageTrackerService : Service() {
         val userEmail = prefs.getString("flutter.userEmail", null) ?: prefs.getString("flutter.flutter.userEmail", null)
         AppTimerEnforcer.initialize(this, userEmail)
 
+        if (!isAccessibilityServiceEnabled(this)) {
+            Log.w(TAG, "⚠ Accessibility service is NOT enabled — app timer blocking will not work until the user enables it in Settings → Accessibility.")
+        }
+
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
         schedulePeriodicJobIfNeeded(this)
         scheduleEndOfDayJob(this)
         finalizeYesterdayIfNeeded(this)
-        Thread { try { runFullBackfill(this, forceOverwrite = true) } catch (e: Exception) {} }.start()
+        // forceOverwrite=false: the service restarts often; only recompute days that need it.
+        Thread { try { runFullBackfill(this, forceOverwrite = false) } catch (e: Exception) {} }.start()
 
         handler.post(uploadRunnable)
         handler.post(enforceTimerRunnable)

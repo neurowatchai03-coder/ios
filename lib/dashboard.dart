@@ -12,19 +12,11 @@ import 'package:path_provider/path_provider.dart';
 
 import 'login_screen.dart';
 import 'loved_ones_tab.dart';
-import 'content_analysis_tab.dart'; // Contains SleepTimersTab
+import 'content_analysis_tab.dart' hide ProfileScreen;
 import 'app_timers_widgets.dart';
 import 'profile_screen.dart';
+import 'theme_manager.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-
-// ── Theme Constants from Reference Image ────────────────────────────────────
-const Color bgDarkest = Color(0xFF040B16);
-const Color bgLighter = Color(0xFF0F203C);
-const Color accentCyan = Color(0xFF00D4FF);
-const Color textPrimary = Colors.white;
-const Color textSecondary = Color(0xFF8E9EBB);
-final Color cardBackground = const Color(0xFF132A4A).withOpacity(0.5);
-const Color cardBorder = Color(0xFF1E3D6B);
 
 enum _StatusLevel { good, moderate, bad, neutral }
 
@@ -36,7 +28,7 @@ class _ChipData {
   final String statusText;
   final _StatusLevel level;
 
-  const _ChipData({
+  _ChipData({
     required this.icon,
     required this.iconColor,
     required this.iconBg,
@@ -50,7 +42,7 @@ class Dashboard extends StatefulWidget {
   final String userEmail;
   final String userName;
 
-  const Dashboard({
+  Dashboard({
     super.key,
     required this.userEmail,
     required this.userName,
@@ -71,7 +63,7 @@ class _StatCard {
   final int? previousVal;
   final bool deltaIsGoodWhenPositive;
 
-  const _StatCard({
+  _StatCard({
     required this.icon,
     required this.iconColor,
     required this.iconBg,
@@ -85,7 +77,18 @@ class _StatCard {
 }
 
 class _DashboardState extends State<Dashboard> {
-  static const _channel = MethodChannel('com.example.untitled5/usage');
+  // ── Theme-aware colors ──────────────────────────────────────────────────────
+  bool get _isDark => Theme.of(context).brightness == Brightness.dark;
+  Color get _bgDarkest => _isDark ? AppTheme.darkBgDarkest : AppTheme.lightBgDarkest;
+  Color get _bgLighter => _isDark ? AppTheme.darkBgLighter : AppTheme.lightBgLighter;
+  Color get _accentCyan => _isDark ? AppTheme.darkAccentCyan : AppTheme.lightAccentCyan;
+  Color get _textPrimary => _isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
+  Color get _textSecondary => _isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
+  Color get _cardBackground => _isDark ? AppTheme.darkCardBackground : AppTheme.lightCardBackground;
+  Color get _cardBorder => _isDark ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
+
+  static final MethodChannel _channel =
+  MethodChannel('com.example.untitled5/usage');
 
   bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
 
@@ -99,7 +102,6 @@ class _DashboardState extends State<Dashboard> {
   );
   late DateTime _selectedDay = _days.last;
 
-  // Index into `_days` marking the start of the currently visible 7-day window.
   late int _weekStartIndex = _days.length - 7;
 
   final Set<String> _firebaseDaysWithData = {};
@@ -136,15 +138,24 @@ class _DashboardState extends State<Dashboard> {
   // ── Weekly chart state ────────────────────────────────────────────────────
   Map<String, int> _weeklyTotals = {};
   bool _weeklyLoaded = false;
+  bool _refreshingBars = false;
+  Timer? _autoTimer;
+
+  // ── Notification State ────────────────────────────────────────────────────
+  StreamSubscription? _notifSub;
+  int _notificationCount = 0;
+  bool _showNotificationsView = false;
+  List<Map<String, dynamic>> _notificationsList = [];
 
   @override
   void initState() {
     super.initState();
     _subscribeDay(_selectedDay);
+    _listenForNotifications();
     if (_isAndroid) {
       Future.microtask(_loadLocalDaysWithData);
       Future.microtask(_checkFirebaseDaysWithData);
-      Future.microtask(_loadWeeklyTotals);
+      Future.microtask(() => _refreshWeeklyBars(resubscribe: false));
       Future.microtask(_loadProfileImage);
     } else {
       setState(() {
@@ -153,14 +164,128 @@ class _DashboardState extends State<Dashboard> {
         _permissionGranted = true;
       });
       Future.microtask(_checkFirebaseDaysWithData);
-      Future.microtask(_loadWeeklyTotals);
+      Future.microtask(() => _refreshWeeklyBars(resubscribe: false));
     }
+    // Keep the bars fresh without user action.
+    _autoTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && !_refreshingBars) _loadWeeklyTotals();
+    });
   }
 
   @override
   void dispose() {
     _reportSub?.cancel();
+    _notifSub?.cancel();
+    _autoTimer?.cancel();
     super.dispose();
+  }
+
+  // ── Notifications Actions & Listeners ─────────────────────────────────────
+  void _listenForNotifications() {
+    _notifSub = FirebaseFirestore.instance
+        .collection("shares")
+        .doc(widget.userEmail)
+        .collection("connections")
+        .snapshots()
+        .listen((snap) {
+      int unreadCount = 0;
+      List<Map<String, dynamic>> notifs = [];
+
+      for (final doc in snap.docs) {
+        final data = doc.data();
+        final email = doc.id;
+
+        final incShare = data["incomingShareStatus"] as String?;
+        final incReq = data["incomingRequestStatus"] as String?;
+        final shareStatus = data["shareStatus"] as String?;
+        final reqStatus = data["requestStatus"] as String?;
+
+        if (incShare == "pending" && !(data["incShareDeleted"] ?? false)) {
+          final isNew = !(data["incShareRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Wants to share their report with you', 'isNew': isNew, 'type': 'incShare'});
+        }
+
+        if (incReq == "pending" && !(data["incReqDeleted"] ?? false)) {
+          final isNew = !(data["incReqRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Requested to view your report', 'isNew': isNew, 'type': 'incReq'});
+        }
+
+        if (shareStatus == "accepted" && !(data["shareAcceptedDeleted"] ?? false)) {
+          final isNew = !(data["shareAcceptedRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Accepted your share request', 'isNew': isNew, 'type': 'shareAccepted'});
+        }
+
+        if (reqStatus == "accepted" && !(data["reqAcceptedDeleted"] ?? false)) {
+          final isNew = !(data["reqAcceptedRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Accepted your request to view their report', 'isNew': isNew, 'type': 'reqAccepted'});
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _notificationCount = unreadCount;
+          _notificationsList = notifs;
+        });
+      }
+    });
+  }
+
+  Future<void> _markAsRead(String email, String type) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(email)
+          .set({"${type}Read": true}, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint("Error marking as read: $e");
+    }
+  }
+
+  Future<void> _deleteNotif(String email, String type) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(email)
+          .set({"${type}Deleted": true}, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint("Error deleting notification: $e");
+    }
+  }
+
+  Future<void> _markAllAsRead() async {
+    final batch = FirebaseFirestore.instance.batch();
+    for (final notif in _notificationsList) {
+      if (notif['isNew']) {
+        final docRef = FirebaseFirestore.instance
+            .collection("shares")
+            .doc(widget.userEmail)
+            .collection("connections")
+            .doc(notif['email']);
+        batch.set(docRef, {"${notif['type']}Read": true}, SetOptions(merge: true));
+      }
+    }
+    await batch.commit();
+  }
+
+  Future<void> _deleteAllNotifs() async {
+    final batch = FirebaseFirestore.instance.batch();
+    for (final notif in _notificationsList) {
+      final docRef = FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(notif['email']);
+      batch.set(docRef, {"${notif['type']}Deleted": true}, SetOptions(merge: true));
+    }
+    await batch.commit();
   }
 
   // ── Android-only: local usage channel calls ───────────────────────────────
@@ -261,6 +386,8 @@ class _DashboardState extends State<Dashboard> {
         _focusTimeStatus   = json['focusTimeStatus'] as String?;
         _sleepImpactStatus = json['sleepImpactStatus'] as String?;
         _continuousUsage   = parsedCont;
+        final t = (json['totalMins'] as num?)?.toInt();
+        if (t != null) _weeklyTotals[_dateKey(day)] = t;
       } else {
         _reportLoaded = true;
       }
@@ -276,14 +403,12 @@ class _DashboardState extends State<Dashboard> {
 
   // ── Profile Image Loading ──────────────────────────────────────────────────
 
-  // ✅ FIXED: Include user UID in filename
   Future<void> _loadProfileImage() async {
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) return;
+      if (widget.userEmail.isEmpty) return;
 
       final directory = await getApplicationDocumentsDirectory();
-      final imageFile = File('${directory.path}/profile_image_$uid.png');  // ← Add UID
+      final imageFile = File('${directory.path}/profile_image_${widget.userEmail.hashCode}.png');
 
       if (await imageFile.exists()) {
         final bytes = await imageFile.readAsBytes();
@@ -292,7 +417,7 @@ class _DashboardState extends State<Dashboard> {
         }
       }
     } catch (e) {
-      print('Error loading profile image: $e');
+      debugPrint('Error loading profile image: $e');
     }
   }
 
@@ -335,6 +460,7 @@ class _DashboardState extends State<Dashboard> {
 
   // ── Weekly totals ─────────────────────────────────────────────────────────
 
+  /// Cheap: reads the 7 visible days from Firestore and merges them in.
   Future<void> _loadWeeklyTotals() async {
     final Map<String, int> totals = {};
     final futures = <Future>[];
@@ -354,7 +480,57 @@ class _DashboardState extends State<Dashboard> {
       }).catchError((_) {}));
     }
     await Future.wait(futures);
-    if (mounted) setState(() { _weeklyTotals = totals; _weeklyLoaded = true; });
+    if (mounted) {
+      setState(() {
+        _weeklyTotals = {..._weeklyTotals, ...totals};
+        _weeklyLoaded = true;
+      });
+    }
+  }
+
+  /// Full reload (used on start, week navigation and the refresh button):
+  /// Firestore first, then — on Android — recompute each visible day from the
+  /// device so bars are correct even when the cloud copy is missing/stale.
+  Future<void> _refreshWeeklyBars({bool resubscribe = true}) async {
+    if (_refreshingBars) return;
+    if (mounted) setState(() => _refreshingBars = true);
+    try {
+      await _loadWeeklyTotals();
+
+      if (_isAndroid && _permissionGranted) {
+        for (final day in _visibleDays) {
+          final key = _dateKey(day);
+          try {
+            final raw = _isToday(day)
+                ? await _channel.invokeMethod<String>('getTodayUsage')
+                : await _channel.invokeMethod<String>('getUsageForDate', {'dateKey': key});
+            if (raw != null && mounted) {
+              final j = jsonDecode(raw) as Map<String, dynamic>;
+              final t = (j['totalMins'] as num?)?.toInt() ?? 0;
+              setState(() => _weeklyTotals[key] = t);
+            }
+          } on PlatformException catch (e) {
+            if (e.code == 'PERMISSION_DENIED') {
+              if (mounted) setState(() => _permissionGranted = false);
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+      if (mounted) setState(() => _weeklyLoaded = true);
+      _checkFirebaseDaysWithData();
+      if (resubscribe && mounted) _subscribeDay(_selectedDay);
+    } finally {
+      if (mounted) setState(() => _refreshingBars = false);
+    }
+  }
+
+  int _minsFor(String key) {
+    if (key == _dateKey(_selectedDay) && _reportLoaded && !_isEmptyReport(_rawReport)) {
+      final live = _parseTotalMins();
+      if (live > 0) return live;
+    }
+    return _weeklyTotals[key] ?? 0;
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
@@ -400,8 +576,6 @@ class _DashboardState extends State<Dashboard> {
     return "${h}h ${m.toString().padLeft(2, '0')}m";
   }
 
-  /// Classify a day's total minutes into a Low / Medium / High status level,
-  /// used to color the small indicator under each date in the date card.
   _StatusLevel _dayStatusLevel(int mins) {
     if (mins <= 0) return _StatusLevel.neutral;
     if (mins <= 120) return _StatusLevel.good;
@@ -409,7 +583,6 @@ class _DashboardState extends State<Dashboard> {
     return _StatusLevel.bad;
   }
 
-  /// Format timestamp to display as "HH:MM:SS" ensuring 2-digit seconds
   String _formatTimestamp(String timestamp) {
     if (timestamp.isEmpty) return "";
     if (timestamp.length >= 19) {
@@ -424,7 +597,6 @@ class _DashboardState extends State<Dashboard> {
     return timestamp;
   }
 
-  /// Get initials from name (e.g., "Kathan Shah" -> "KS")
   String _getInitials(String name) {
     final parts = name.trim().split(RegExp(r'\s+'));
     if (parts.isEmpty) return "";
@@ -438,7 +610,8 @@ class _DashboardState extends State<Dashboard> {
     final rows = <AppRow>[];
     if (report.isEmpty) return rows;
     final lines = report.split('\n');
-    final durationRe = RegExp(r'(\d+h\s+\d+m|\d+m|\d+s)');
+    // duration is always the LAST token of the line (before "|package"): "1h 05m", "12m" or "45s"
+    final durationRe = RegExp(r'(\d+h\s+\d+m|\d+h|\d+m|\d+s)\s*$');
 
     for (final line in lines) {
       if (line.startsWith('─') ||
@@ -589,6 +762,8 @@ class _DashboardState extends State<Dashboard> {
           _sleepImpactStatus = data["sleepImpactStatus"] as String?;
           _continuousUsage   = parsedCont;
           _firebaseDaysWithData.add(_dateKey(day));
+          final t = (data["totalMins"] as num?)?.toInt();
+          if (t != null) _weeklyTotals[_dateKey(day)] = t;
         });
       }
     }, onError: (e) {
@@ -602,24 +777,23 @@ class _DashboardState extends State<Dashboard> {
     });
   }
 
-  /// Show logout confirmation dialog
   Future<void> _signOut() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: bgLighter,
-        title: const Text(
+        backgroundColor: _bgLighter,
+        title: Text(
           "Sign Out?",
           style: TextStyle(
-            color: textPrimary,
+            color: _textPrimary,
             fontSize: 18,
             fontWeight: FontWeight.w700,
           ),
         ),
-        content: const Text(
+        content: Text(
           "Are you sure you want to sign out? You'll need to log in again to access your dashboard.",
           style: TextStyle(
-            color: textSecondary,
+            color: _textSecondary,
             fontSize: 14,
             height: 1.5,
           ),
@@ -627,17 +801,17 @@ class _DashboardState extends State<Dashboard> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text(
+            child: Text(
               "Cancel",
               style: TextStyle(
-                color: accentCyan,
+                color: _accentCyan,
                 fontWeight: FontWeight.w600,
               ),
             ),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
+            child: Text(
               "Sign Out",
               style: TextStyle(
                 color: Colors.redAccent,
@@ -658,7 +832,7 @@ class _DashboardState extends State<Dashboard> {
     await prefs.setBool("loggedIn", false);
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
+      MaterialPageRoute(builder: (_) => LoginScreen()),
     );
   }
 
@@ -666,13 +840,13 @@ class _DashboardState extends State<Dashboard> {
 
   List<_StatCard> _buildStatData() {
     final totalMins = _parseTotalMins();
-    final appCount  = _appRows.where((r) => r.durationMs >= 60000).length;
+    final appCount  = _appRows.where((r) => r.durationMs > 0).length;
     return [
       _StatCard(
         icon: Icons.smartphone_outlined,
-        iconColor: accentCyan,
-        iconBg: accentCyan.withOpacity(0.15),
-        cardBg: cardBackground,
+        iconColor: _accentCyan,
+        iconBg: _accentCyan.withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "Screen Time",
         value: totalMins == 0 ? "—" : _fmtMins(totalMins),
         currentVal: totalMins,
@@ -681,9 +855,9 @@ class _DashboardState extends State<Dashboard> {
       ),
       _StatCard(
         icon: Icons.grid_view_rounded,
-        iconColor: const Color(0xFF6C5CE7),
-        iconBg: const Color(0xFF6C5CE7).withOpacity(0.15),
-        cardBg: cardBackground,
+        iconColor: Color(0xFF6C5CE7),
+        iconBg: Color(0xFF6C5CE7).withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "App Usage",
         value: appCount == 0 ? "—" : "$appCount Apps",
         currentVal: appCount,
@@ -692,9 +866,9 @@ class _DashboardState extends State<Dashboard> {
       ),
       _StatCard(
         icon: Icons.track_changes_rounded,
-        iconColor: Colors.greenAccent,
-        iconBg: Colors.greenAccent.withOpacity(0.15),
-        cardBg: cardBackground,
+        iconColor: Colors.blue,
+        iconBg: Colors.blue.withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "Focus Time",
         value: _focusMinutes == null ? "—" : _fmtMins(_focusMinutes!),
         currentVal: _focusMinutes,
@@ -705,7 +879,7 @@ class _DashboardState extends State<Dashboard> {
         icon: Icons.bedtime_outlined,
         iconColor: Colors.orangeAccent,
         iconBg: Colors.orangeAccent.withOpacity(0.15),
-        cardBg: cardBackground,
+        cardBg: _cardBackground,
         label: "Pickups",
         value: _pickups == null ? "—" : "${_pickups!} Times",
         currentVal: _pickups,
@@ -723,7 +897,7 @@ class _DashboardState extends State<Dashboard> {
 
   Color _chipIconColor(_StatusLevel level) {
     switch (level) {
-      case _StatusLevel.good:     return Colors.greenAccent;
+      case _StatusLevel.good:     return Colors.blue;
       case _StatusLevel.moderate: return Colors.orangeAccent;
       case _StatusLevel.bad:      return Colors.redAccent;
       case _StatusLevel.neutral:  return Colors.grey;
@@ -732,7 +906,7 @@ class _DashboardState extends State<Dashboard> {
 
   Color _chipIconBg(_StatusLevel level) {
     switch (level) {
-      case _StatusLevel.good:     return Colors.greenAccent.withOpacity(0.15);
+      case _StatusLevel.good:     return Colors.blue.withOpacity(0.15);
       case _StatusLevel.moderate: return Colors.orangeAccent.withOpacity(0.15);
       case _StatusLevel.bad:      return Colors.redAccent.withOpacity(0.15);
       case _StatusLevel.neutral:  return Colors.grey.withOpacity(0.15);
@@ -790,16 +964,16 @@ class _DashboardState extends State<Dashboard> {
           padding: EdgeInsets.only(
               right: entry.key < chips.length - 1 ? 6.0 : 0),
           child: Container(
-            padding: const EdgeInsets.all(13),
+            padding: EdgeInsets.all(13),
             decoration: BoxDecoration(
-              color: cardBackground,
+              color: _cardBackground,
               borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: cardBorder),
+              border: Border.all(color: _cardBorder),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withOpacity(0.2),
                   blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  offset: Offset(0, 3),
                 )
               ],
             ),
@@ -816,15 +990,15 @@ class _DashboardState extends State<Dashboard> {
                   child: Icon(entry.value.icon,
                       color: entry.value.iconColor, size: 20),
                 ),
-                const SizedBox(height: 10),
+                SizedBox(height: 10),
                 Text(entry.value.label,
-                    style: const TextStyle(
-                        color: textSecondary,
+                    style: TextStyle(
+                        color: _textSecondary,
                         fontSize: 11,
                         fontWeight: FontWeight.w500),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 4),
+                SizedBox(height: 4),
                 Text(entry.value.statusText,
                     style: TextStyle(
                       color: _chipIconColor(entry.value.level),
@@ -846,22 +1020,22 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _buildIosBanner() {
     return Container(
-      margin: const EdgeInsets.only(bottom: 14),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      margin: EdgeInsets.only(bottom: 14),
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: accentCyan.withOpacity(0.1),
+        color: _accentCyan.withOpacity(0.1),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: accentCyan.withOpacity(0.4)),
+        border: Border.all(color: _accentCyan.withOpacity(0.4)),
       ),
-      child: const Row(children: [
-        Icon(Icons.info_outline_rounded, color: accentCyan, size: 18),
+      child: Row(children: [
+        Icon(Icons.info_outline_rounded, color: _accentCyan, size: 18),
         SizedBox(width: 10),
         Expanded(
           child: Text(
             "Screen time tracking is available on Android only. "
                 "Cloud-synced reports from your Android device will appear here.",
             style: TextStyle(
-                color: accentCyan,
+                color: _accentCyan,
                 fontSize: 12,
                 fontWeight: FontWeight.w500),
           ),
@@ -874,9 +1048,9 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _buildPermissionCard() {
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: const Color(0xFF1F1A0A),
+        color: Color(0xFF1F1A0A),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.orangeAccent.withOpacity(0.5)),
       ),
@@ -888,50 +1062,50 @@ class _DashboardState extends State<Dashboard> {
               color: Colors.orangeAccent.withOpacity(0.15),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(Icons.lock_clock_rounded,
+            child: Icon(Icons.lock_clock_rounded,
                 color: Colors.orangeAccent, size: 22),
           ),
-          const SizedBox(width: 12),
-          const Expanded(
+          SizedBox(width: 12),
+          Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text("Usage Access Required",
                       style: TextStyle(
-                          color: textPrimary,
+                          color: _textPrimary,
                           fontSize: 14,
                           fontWeight: FontWeight.w700)),
                   SizedBox(height: 2),
                   Text("Grant permission to see your app usage",
-                      style: TextStyle(color: textSecondary, fontSize: 12)),
+                      style: TextStyle(color: _textSecondary, fontSize: 12)),
                 ]),
           ),
         ]),
-        const SizedBox(height: 14),
-        const Text(
+        SizedBox(height: 14),
+        Text(
           "To show your screen time and app usage report, this app needs "
               "Usage Access permission.\n\nGo to Settings → Apps → Special App "
               "Access → Usage Access and enable it for this app.",
-          style: TextStyle(color: textPrimary, fontSize: 12, height: 1.6),
+          style: TextStyle(color: _textPrimary, fontSize: 12, height: 1.6),
         ),
-        const SizedBox(height: 16),
+        SizedBox(height: 16),
         SizedBox(
           width: double.infinity,
           height: 46,
           child: ElevatedButton.icon(
             onPressed: _openUsageSettings,
-            icon: const Icon(Icons.settings_rounded, size: 18),
-            label: const Text("Open Usage Access Settings",
+            icon: Icon(Icons.settings_rounded, size: 18),
+            label: Text("Open Usage Access Settings",
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.orangeAccent,
-              foregroundColor: bgDarkest,
+              foregroundColor: _bgDarkest,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12)),
               elevation: 0,
             ),
           ),
         ),
-        const SizedBox(height: 10),
+        SizedBox(height: 10),
         SizedBox(
           width: double.infinity,
           height: 40,
@@ -945,16 +1119,17 @@ class _DashboardState extends State<Dashboard> {
               await _loadLocalDaysWithData();
               if (_permissionGranted) {
                 await _fetchLocalUsageForDay(_selectedDay);
+                _refreshWeeklyBars(resubscribe: false);
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
+                  SnackBar(
                     content: Text("Permission granted! Loading your data…"),
                     duration: Duration(seconds: 2),
                   ),
                 );
               }
             },
-            icon: const Icon(Icons.refresh_rounded, size: 16),
-            label: const Text("I've granted it — refresh",
+            icon: Icon(Icons.refresh_rounded, size: 16),
+            label: Text("I've granted it — refresh",
                 style: TextStyle(fontSize: 12)),
             style: TextButton.styleFrom(
                 foregroundColor: Colors.orangeAccent),
@@ -965,25 +1140,25 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _buildLocalDataBanner() => Container(
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+    margin: EdgeInsets.only(bottom: 14),
+    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
     decoration: BoxDecoration(
-      color: accentCyan.withOpacity(0.1),
+      color: _accentCyan.withOpacity(0.1),
       borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: accentCyan.withOpacity(0.4)),
+      border: Border.all(color: _accentCyan.withOpacity(0.4)),
     ),
-    child: const Row(children: [
+    child: Row(children: [
       SizedBox(
         width: 14, height: 14,
         child: CircularProgressIndicator(
-            color: accentCyan, strokeWidth: 2),
+            color: _accentCyan, strokeWidth: 2),
       ),
       SizedBox(width: 10),
       Expanded(
         child: Text(
           "Showing live on-device data — syncing to cloud…",
           style: TextStyle(
-              color: accentCyan,
+              color: _accentCyan,
               fontSize: 12,
               fontWeight: FontWeight.w500),
         ),
@@ -992,14 +1167,14 @@ class _DashboardState extends State<Dashboard> {
   );
 
   Widget _buildLocalPastBanner() => Container(
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+    margin: EdgeInsets.only(bottom: 14),
+    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
     decoration: BoxDecoration(
-      color: const Color(0xFF6C5CE7).withOpacity(0.1),
+      color: Color(0xFF6C5CE7).withOpacity(0.1),
       borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: const Color(0xFF6C5CE7).withOpacity(0.4)),
+      border: Border.all(color: Color(0xFF6C5CE7).withOpacity(0.4)),
     ),
-    child: const Row(children: [
+    child: Row(children: [
       Icon(Icons.phone_android_rounded, color: Color(0xFF6C5CE7), size: 16),
       SizedBox(width: 10),
       Expanded(
@@ -1024,10 +1199,10 @@ class _DashboardState extends State<Dashboard> {
           width: 8, height: 8,
           decoration: BoxDecoration(color: color, shape: BoxShape.circle),
         ),
-        const SizedBox(width: 6),
+        SizedBox(width: 6),
         Text(label,
-            style: const TextStyle(
-                color: textSecondary,
+            style: TextStyle(
+                color: _textSecondary,
                 fontSize: 11,
                 fontWeight: FontWeight.w500)),
       ],
@@ -1040,16 +1215,16 @@ class _DashboardState extends State<Dashboard> {
     final canGoForward = _weekStartIndex < _days.length - 7;
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: cardBackground,
+        color: _cardBackground,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: cardBorder),
+        border: Border.all(color: _cardBorder),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withOpacity(0.2),
             blurRadius: 10,
-            offset: const Offset(0, 3),
+            offset: Offset(0, 3),
           ),
         ],
       ),
@@ -1061,8 +1236,8 @@ class _DashboardState extends State<Dashboard> {
             children: [
               Text(
                 _monthYearLabel(visible.last),
-                style: const TextStyle(
-                    color: textPrimary,
+                style: TextStyle(
+                    color: _textPrimary,
                     fontSize: 15,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.2),
@@ -1076,16 +1251,16 @@ class _DashboardState extends State<Dashboard> {
                         _weekStartIndex =
                             (_weekStartIndex - 7).clamp(0, _days.length - 7);
                       });
-                      _loadWeeklyTotals();
+                      _refreshWeeklyBars(resubscribe: false);
                     }
                         : null,
                     child: Icon(Icons.chevron_left_rounded,
                         color: canGoBack
-                            ? textSecondary
-                            : textSecondary.withOpacity(0.25),
+                            ? _textSecondary
+                            : _textSecondary.withOpacity(0.25),
                         size: 22),
                   ),
-                  const SizedBox(width: 14),
+                  SizedBox(width: 14),
                   GestureDetector(
                     onTap: canGoForward
                         ? () {
@@ -1093,30 +1268,31 @@ class _DashboardState extends State<Dashboard> {
                         _weekStartIndex =
                             (_weekStartIndex + 7).clamp(0, _days.length - 7);
                       });
-                      _loadWeeklyTotals();
+                      _refreshWeeklyBars(resubscribe: false);
                     }
                         : null,
                     child: Icon(Icons.chevron_right_rounded,
                         color: canGoForward
-                            ? textSecondary
-                            : textSecondary.withOpacity(0.25),
+                            ? _textSecondary
+                            : _textSecondary.withOpacity(0.25),
                         size: 22),
                   ),
                 ],
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: visible.map((day) {
               final selected = _dateKey(day) == _dateKey(_selectedDay);
               final key = _dateKey(day);
-              final mins = _weeklyTotals[key];
+              final hasVal = selected || _weeklyTotals[key] != null;
+              final mins = hasVal ? _minsFor(key) : null;
               final level =
               mins == null ? _StatusLevel.neutral : _dayStatusLevel(mins);
               final indicatorColor = level == _StatusLevel.neutral
-                  ? cardBorder
+                  ? _cardBorder
                   : _chipIconColor(level);
 
               return Expanded(
@@ -1130,24 +1306,24 @@ class _DashboardState extends State<Dashboard> {
                       Text(_shortDay(day),
                           style: TextStyle(
                               fontSize: 11,
-                              color: selected ? accentCyan : textSecondary,
+                              color: selected ? _accentCyan : _textSecondary,
                               fontWeight: selected
                                   ? FontWeight.w700
                                   : FontWeight.w500)),
-                      const SizedBox(height: 8),
+                      SizedBox(height: 8),
                       AnimatedContainer(
-                        duration: const Duration(milliseconds: 200),
+                        duration: Duration(milliseconds: 200),
                         width: 34,
                         height: 34,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: selected ? accentCyan : Colors.transparent,
+                          color: selected ? _accentCyan : Colors.transparent,
                           boxShadow: selected
                               ? [
                             BoxShadow(
-                              color: accentCyan.withOpacity(0.4),
+                              color: _accentCyan.withOpacity(0.4),
                               blurRadius: 10,
-                              offset: const Offset(0, 2),
+                              offset: Offset(0, 2),
                             )
                           ]
                               : null,
@@ -1158,12 +1334,12 @@ class _DashboardState extends State<Dashboard> {
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
-                              color: selected ? bgDarkest : textPrimary,
+                              color: selected ? _bgDarkest : _textPrimary,
                             ),
                           ),
                         ),
                       ),
-                      const SizedBox(height: 8),
+                      SizedBox(height: 8),
                       Container(
                         width: 20,
                         height: 3,
@@ -1178,14 +1354,14 @@ class _DashboardState extends State<Dashboard> {
               );
             }).toList(),
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              _legendDot(Colors.greenAccent, "Low"),
-              const SizedBox(width: 16),
+              _legendDot(Colors.blue, "Low"),
+              SizedBox(width: 16),
               _legendDot(Colors.orangeAccent, "Medium"),
-              const SizedBox(width: 16),
+              SizedBox(width: 16),
               _legendDot(Colors.redAccent, "High"),
             ],
           ),
@@ -1196,142 +1372,174 @@ class _DashboardState extends State<Dashboard> {
 
   // ── Weekly chart ──────────────────────────────────────────────────────────
 
+  Widget _buildRefreshButton() {
+    return GestureDetector(
+      onTap: _refreshingBars ? null : () => _refreshWeeklyBars(),
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: _accentCyan.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: _accentCyan.withOpacity(0.3)),
+        ),
+        child: Center(
+          child: _refreshingBars
+              ? SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(color: _accentCyan, strokeWidth: 2),
+          )
+              : Icon(Icons.refresh_rounded, color: _accentCyan, size: 20),
+        ),
+      ),
+    );
+  }
+
   Widget _buildWeeklyChart() {
     final visible = _visibleDays;
     final selectedKey = _dateKey(_selectedDay);
-    final selectedMins = _weeklyTotals[selectedKey] ?? _parseTotalMins();
+    final selectedMins = _minsFor(selectedKey);
 
-    final otherVals = _weeklyTotals.entries
-        .where((e) => e.key != selectedKey)
-        .map((e) => e.value)
-        .toList();
+    // Compare with the previous calendar day (when we have it).
+    final prevKey = _dateKey(_selectedDay.subtract(Duration(days: 1)));
+    final prevMins = _weeklyTotals[prevKey];
     String? deltaText;
-    Color deltaColor = textSecondary;
+    Color deltaColor = _textSecondary;
     IconData deltaIcon = Icons.remove_rounded;
-    if (otherVals.isNotEmpty && selectedMins > 0) {
-      final avg = otherVals.reduce((a, b) => a + b) / otherVals.length;
-      if (avg > 0) {
-        final diffPct = (((selectedMins - avg) / avg) * 100).round();
-        final isLess = diffPct < 0;
-        deltaColor = isLess ? Colors.greenAccent : Colors.redAccent;
-        deltaIcon = isLess ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded;
-        deltaText = "${diffPct.abs()}% ${isLess ? 'less' : 'more'} than yesterday";
-      }
+    if (prevMins != null && prevMins > 0 && selectedMins > 0) {
+      final diffPct = (((selectedMins - prevMins) / prevMins) * 100).round();
+      final isLess = diffPct < 0;
+      deltaColor = isLess ? Colors.blue : Colors.redAccent;
+      deltaIcon = isLess ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded;
+      deltaText = "${diffPct.abs()}% ${isLess ? 'less' : 'more'} than yesterday";
     }
 
-    final maxMins = _weeklyTotals.values.isEmpty
-        ? 60
-        : _weeklyTotals.values.reduce((a, b) => a > b ? a : b);
+    int maxMins = 0;
+    for (final d in visible) {
+      final v = _minsFor(_dateKey(d));
+      if (v > maxMins) maxMins = v;
+    }
     final chartMax = maxMins <= 0 ? 60 : maxMins;
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: cardBackground,
+        color: _cardBackground,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: cardBorder),
+        border: Border.all(color: _cardBorder),
         boxShadow: [
-          BoxShadow(color: Colors.black.withOpacity(0.2), blurRadius: 12, offset: const Offset(0, 4)),
+          BoxShadow(color: Colors.black.withOpacity(0.2), blurRadius: 12, offset: Offset(0, 4)),
         ],
       ),
-      child: !_weeklyLoaded
-          ? const SizedBox(
-        height: 180,
-        child: Center(child: CircularProgressIndicator(color: accentCyan, strokeWidth: 2)),
-      )
-          : Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Stack(
         children: [
-          Text(
-            _isToday(_selectedDay)
-                ? "Total time on screen today"
-                : "Total screen time — ${_dayLabel(_selectedDay)}",
-            style: const TextStyle(
-                color: textSecondary, fontSize: 12, fontWeight: FontWeight.w500),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            selectedMins == 0 ? "—" : _fmtMins(selectedMins),
-            style: const TextStyle(
-                color: textPrimary,
-                fontSize: 28,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -0.6),
-          ),
-          if (deltaText != null) ...[
-            const SizedBox(height: 4),
-            Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(deltaIcon, color: deltaColor, size: 13),
-              const SizedBox(width: 3),
-              Text(deltaText,
+          !_weeklyLoaded
+              ? SizedBox(
+            height: 180,
+            child: Center(child: CircularProgressIndicator(color: _accentCyan, strokeWidth: 2)),
+          )
+              : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: EdgeInsets.only(right: 44),
+                child: Text(
+                  _isToday(_selectedDay)
+                      ? "Total time on screen today"
+                      : "Total screen time — ${_dayLabel(_selectedDay)}",
                   style: TextStyle(
-                      color: deltaColor, fontSize: 12, fontWeight: FontWeight.w700)),
-            ]),
-          ],
-          const SizedBox(height: 20),
-          SizedBox(
-            height: 150,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: visible.map((day) {
-                final key = _dateKey(day);
-                final mins = _weeklyTotals[key] ?? 0;
-                final isSelected = key == selectedKey;
-                final heightFrac =
-                chartMax == 0 ? 0.0 : (mins / chartMax).clamp(0.0, 1.0);
+                      color: _textSecondary, fontSize: 12, fontWeight: FontWeight.w500),
+                ),
+              ),
+              SizedBox(height: 6),
+              Text(
+                selectedMins == 0 ? "—" : _fmtMins(selectedMins),
+                style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 28,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.6),
+              ),
+              if (deltaText != null) ...[
+                SizedBox(height: 4),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(deltaIcon, color: deltaColor, size: 13),
+                  SizedBox(width: 3),
+                  Text(deltaText,
+                      style: TextStyle(
+                          color: deltaColor, fontSize: 12, fontWeight: FontWeight.w700)),
+                ]),
+              ],
+              SizedBox(height: 20),
+              SizedBox(
+                height: 150,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: visible.map((day) {
+                    final key = _dateKey(day);
+                    final mins = _minsFor(key);
+                    final isSelected = key == selectedKey;
+                    final heightFrac =
+                    chartMax == 0 ? 0.0 : (mins / chartMax).clamp(0.0, 1.0);
 
-                return GestureDetector(
-                  onTap: () => _subscribeDay(day),
-                  behavior: HitTestBehavior.opaque,
-                  child: SizedBox(
-                    width: 38,
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        Text(
-                          mins > 0 ? _fmtMins(mins) : "",
-                          style: TextStyle(
-                            color: isSelected ? accentCyan : textSecondary,
-                            fontSize: 9,
-                            fontWeight:
-                            isSelected ? FontWeight.w700 : FontWeight.w500,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        AnimatedContainer(
-                          duration: const Duration(milliseconds: 300),
-                          height: (heightFrac * 96).clamp(4.0, 96.0),
-                          width: 22,
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: isSelected
-                                  ? [accentCyan, accentCyan.withOpacity(0.55)]
-                                  : [
-                                accentCyan.withOpacity(0.45),
-                                accentCyan.withOpacity(0.15),
-                              ],
+                    return GestureDetector(
+                      onTap: () => _subscribeDay(day),
+                      behavior: HitTestBehavior.opaque,
+                      child: SizedBox(
+                        width: 38,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Text(
+                              mins > 0 ? _fmtMins(mins) : "",
+                              style: TextStyle(
+                                color: isSelected ? _accentCyan : _textSecondary,
+                                fontSize: 9,
+                                fontWeight:
+                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                              ),
                             ),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
+                            SizedBox(height: 6),
+                            AnimatedContainer(
+                              duration: Duration(milliseconds: 300),
+                              height: (heightFrac * 96).clamp(4.0, 96.0),
+                              width: 22,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: isSelected
+                                      ? [_accentCyan, _accentCyan.withOpacity(0.55)]
+                                      : [
+                                    _accentCyan.withOpacity(0.45),
+                                    _accentCyan.withOpacity(0.15),
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                            ),
+                            SizedBox(height: 8),
+                            Text(_shortDay(day),
+                                style: TextStyle(
+                                    color: isSelected ? _accentCyan : _textSecondary,
+                                    fontSize: 10,
+                                    fontWeight: isSelected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500)),
+                          ],
                         ),
-                        const SizedBox(height: 8),
-                        Text(_shortDay(day),
-                            style: TextStyle(
-                                color: isSelected ? accentCyan : textSecondary,
-                                fontSize: 10,
-                                fontWeight: isSelected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500)),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
           ),
+          // Refresh button — top right of the bar-chart card
+          Positioned(top: 0, right: 0, child: _buildRefreshButton()),
         ],
       ),
     );
@@ -1346,19 +1554,19 @@ class _DashboardState extends State<Dashboard> {
         _isToday(_selectedDay)
             ? "Today's Device Usage Overview"
             : "${_dayLabel(_selectedDay)}'s Overview",
-        style: const TextStyle(
-            color: textPrimary,
+        style: TextStyle(
+            color: _textPrimary,
             fontSize: 16,
             fontWeight: FontWeight.w700),
       ),
-      const SizedBox(height: 4),
+      SizedBox(height: 4),
       Text(
         _isToday(_selectedDay)
             ? "See how you've used your phone today"
             : "Usage summary for ${_dayLabel(_selectedDay)}",
-        style: const TextStyle(color: textSecondary, fontSize: 13),
+        style: TextStyle(color: _textSecondary, fontSize: 13),
       ),
-      const SizedBox(height: 16),
+      SizedBox(height: 16),
 
       Column(
         children: [
@@ -1367,18 +1575,18 @@ class _DashboardState extends State<Dashboard> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: _statCardTile(cards[0])),
-                const SizedBox(width: 12),
+                SizedBox(width: 12),
                 Expanded(child: _statCardTile(cards[1])),
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
           IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: _statCardTile(cards[2])),
-                const SizedBox(width: 12),
+                SizedBox(width: 12),
                 Expanded(child: _statCardTile(cards[3])),
               ],
             ),
@@ -1400,12 +1608,17 @@ class _DashboardState extends State<Dashboard> {
       final pct        = ((diff / card.previousVal!) * 100).round().abs();
       final isPositive = diff > 0;
       final isGood     = card.deltaIsGoodWhenPositive ? isPositive : !isPositive;
-      final color      = isGood ? Colors.greenAccent : Colors.redAccent;
+      final color      = isGood ? Colors.blue : Colors.redAccent;
       final arrow      = isPositive ? "↑" : "↓";
 
+      // Compared day = the day BEFORE the selected one.
+      final prevLabel = _isToday(_selectedDay)
+          ? "yesterday"
+          : _dayLabel(_selectedDay.subtract(Duration(days: 1)));
+
       final deltaLabel = card.label == "App Usage"
-          ? "$arrow ${diff.abs()} vs yesterday"
-          : "$arrow $pct% vs yesterday";
+          ? "$arrow ${diff.abs()} vs $prevLabel"
+          : "$arrow $pct% vs $prevLabel";
 
       deltaWidget = Text(
         deltaLabel,
@@ -1428,16 +1641,16 @@ class _DashboardState extends State<Dashboard> {
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 12),
       decoration: BoxDecoration(
         color: card.cardBg,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: cardBorder),
+        border: Border.all(color: _cardBorder),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withOpacity(0.15),
             blurRadius: 8,
-            offset: const Offset(0, 4),
+            offset: Offset(0, 4),
           )
         ],
       ),
@@ -1455,7 +1668,7 @@ class _DashboardState extends State<Dashboard> {
             child: Icon(card.icon, color: card.iconColor, size: 16),
           ),
 
-          const SizedBox(width: 10),
+          SizedBox(width: 10),
 
           Expanded(
             child: Column(
@@ -1464,8 +1677,8 @@ class _DashboardState extends State<Dashboard> {
               children: [
                 Text(
                   card.label,
-                  style: const TextStyle(
-                      color: textSecondary,
+                  style: TextStyle(
+                      color: _textSecondary,
                       fontSize: 10,
                       fontWeight: FontWeight.w500,
                       height: 1.1),
@@ -1473,12 +1686,12 @@ class _DashboardState extends State<Dashboard> {
                   overflow: TextOverflow.ellipsis,
                 ),
 
-                const SizedBox(height: 2),
+                SizedBox(height: 2),
 
                 Text(
                   !_reportLoaded ? "—" : card.value,
-                  style: const TextStyle(
-                    color: textPrimary,
+                  style: TextStyle(
+                    color: _textPrimary,
                     fontSize: 14,
                     fontWeight: FontWeight.w800,
                     letterSpacing: -0.3,
@@ -1488,7 +1701,7 @@ class _DashboardState extends State<Dashboard> {
                 ),
 
                 if (deltaWidget != null) ...[
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   deltaWidget,
                 ],
               ],
@@ -1513,42 +1726,44 @@ class _DashboardState extends State<Dashboard> {
       icon = Container(
         width: 36, height: 36,
         decoration: BoxDecoration(
-          color: bgLighter,
+          color: _bgLighter,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: const Icon(Icons.android_rounded,
-            color: textSecondary, size: 20),
+        child: Icon(Icons.android_rounded,
+            color: _textSecondary, size: 20),
       );
     }
     return GestureDetector(
       onTap: () => _showAppUsageTimeline(row),
       behavior: HitTestBehavior.opaque,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
+        padding: EdgeInsets.symmetric(vertical: 6),
         child: Row(children: [
           icon,
-          const SizedBox(width: 12),
+          SizedBox(width: 12),
           Expanded(
             child: Text(row.appName,
-                style: const TextStyle(
-                    color: textPrimary,
+                style: TextStyle(
+                    color: _textPrimary,
                     fontSize: 13,
                     fontWeight: FontWeight.w500),
                 overflow: TextOverflow.ellipsis),
           ),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             decoration: BoxDecoration(
-              color: accentCyan.withOpacity(0.1),
+              color: _accentCyan.withOpacity(0.1),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: accentCyan.withOpacity(0.3)),
+              border: Border.all(color: _accentCyan.withOpacity(0.3)),
             ),
             child: Text(row.duration,
-                style: const TextStyle(
-                    color: accentCyan,
+                style: TextStyle(
+                    color: _accentCyan,
                     fontSize: 12,
                     fontWeight: FontWeight.w600)),
           ),
+          SizedBox(width: 8),
+          Icon(Icons.keyboard_arrow_down_rounded, color: _textSecondary, size: 20),
         ]),
       ),
     );
@@ -1559,8 +1774,8 @@ class _DashboardState extends State<Dashboard> {
   void _showAppUsageTimeline(AppRow row) {
     showModalBottomSheet(
       context: context,
-      backgroundColor: bgDarkest,
-      shape: const RoundedRectangleBorder(
+      backgroundColor: _bgDarkest,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (ctx) => _AppUsageTimelineSheet(
@@ -1578,17 +1793,11 @@ class _DashboardState extends State<Dashboard> {
   // ── Report card ───────────────────────────────────────────────────────────
 
   Widget _reportCard() {
-    final mainRows   = _appRows.where((r) => r.durationMs >= 60000).toList();
-
-    // Split mainRows into first 5 and remaining
-    final topFiveRows = mainRows.take(5).toList();
-    final remainingRows = mainRows.length > 5
-        ? mainRows.sublist(5)
-        : <AppRow>[];
-
-    final othersRows = _appRows
-        .where((r) => r.durationMs > 0 && r.durationMs < 60000)
-        .toList();
+    // Top 5 always visible. EVERYTHING else (including apps used < 1 min)
+    // lives under "View All".
+    final allRows       = _appRows.where((r) => r.durationMs > 0).toList();
+    final topFiveRows   = allRows.take(5).toList();
+    final remainingRows = allRows.length > 5 ? allRows.sublist(5) : <AppRow>[];
 
     String total = "";
     for (final line in _rawReport.split('\n')) {
@@ -1603,23 +1812,23 @@ class _DashboardState extends State<Dashboard> {
     final isEmpty = _appRows.isEmpty && _isEmptyReport(_rawReport);
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: cardBackground,
+        color: _cardBackground,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: cardBorder),
+        border: Border.all(color: _cardBorder),
       ),
       child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(children: [
-              const Icon(Icons.bar_chart_rounded,
-                  color: accentCyan, size: 18),
-              const SizedBox(width: 8),
+              Icon(Icons.bar_chart_rounded,
+                  color: _accentCyan, size: 18),
+              SizedBox(width: 8),
               Expanded(
                 child: Text(title,
-                    style: const TextStyle(
-                        color: textPrimary,
+                    style: TextStyle(
+                        color: _textPrimary,
                         fontSize: 15,
                         fontWeight: FontWeight.w600),
                     overflow: TextOverflow.ellipsis),
@@ -1627,32 +1836,32 @@ class _DashboardState extends State<Dashboard> {
               if (_myLastUpdated.isNotEmpty)
                 Text(
                   _formatTimestamp(_myLastUpdated),
-                  style: const TextStyle(color: textSecondary, fontSize: 10),
+                  style: TextStyle(color: _textSecondary, fontSize: 10),
                 ),
             ]),
-            const Divider(color: cardBorder, height: 20),
+            Divider(color: _cardBorder, height: 20),
             if (isEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
+                padding: EdgeInsets.symmetric(vertical: 16),
                 child: Center(
                   child: Column(children: [
                     Container(
                       width: 56, height: 56,
                       decoration: BoxDecoration(
-                          color: accentCyan.withOpacity(0.1),
+                          color: _accentCyan.withOpacity(0.1),
                           shape: BoxShape.circle),
-                      child: const Icon(Icons.smartphone_rounded,
-                          color: accentCyan, size: 28),
+                      child: Icon(Icons.smartphone_rounded,
+                          color: _accentCyan, size: 28),
                     ),
-                    const SizedBox(height: 12),
-                    const Text("No usage recorded this day",
+                    SizedBox(height: 12),
+                    Text("No usage recorded this day",
                         style: TextStyle(
-                            color: textPrimary,
+                            color: _textPrimary,
                             fontSize: 14,
                             fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
+                    SizedBox(height: 6),
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: EdgeInsets.symmetric(horizontal: 16),
                       child: Text(
                         _isAndroid
                             ? "The device was either not used or the tracker "
@@ -1660,8 +1869,8 @@ class _DashboardState extends State<Dashboard> {
                             : "No usage data synced from your Android device "
                             "for this day.",
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: textSecondary,
+                        style: TextStyle(
+                            color: _textSecondary,
                             fontSize: 12,
                             height: 1.5),
                       ),
@@ -1671,47 +1880,41 @@ class _DashboardState extends State<Dashboard> {
               )
             else if (topFiveRows.isEmpty &&
                 remainingRows.isEmpty &&
-                othersRows.isEmpty &&
                 _rawReport.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
+                padding: EdgeInsets.symmetric(vertical: 8),
                 child: Text(_rawReport,
-                    style: const TextStyle(
-                        color: textPrimary,
+                    style: TextStyle(
+                        color: _textPrimary,
                         fontSize: 13,
                         height: 1.6,
                         fontFamily: "monospace")),
               )
             else ...[
                 if (topFiveRows.isEmpty)
-                  const Padding(
+                  Padding(
                     padding: EdgeInsets.symmetric(vertical: 6),
                     child: Text(
-                      "No apps used for 1+ minute yet today.",
-                      style: TextStyle(color: textSecondary, fontSize: 12),
+                      "No apps used yet today.",
+                      style: TextStyle(color: _textSecondary, fontSize: 12),
                     ),
                   )
                 else
                   ...topFiveRows.map(_appRowTile),
 
-                // ✅ FIXED: Show remaining apps in same column layout
-                // ── Remaining apps + View All button ────────────────────────────────
                 if (remainingRows.isNotEmpty) ...[
-                  // Show hidden apps ABOVE the button when expanded
                   if (_othersExpanded)
                     Padding(
-                      padding: const EdgeInsets.only(top: 8),
+                      padding: EdgeInsets.only(top: 8),
                       child: Column(
                         children: remainingRows.asMap().entries.map((entry) {
                           final isLast = entry.key == remainingRows.length - 1;
-
                           return Column(
                             children: [
                               _appRowTile(entry.value),
-
                               if (!isLast)
                                 Divider(
-                                  color: cardBorder.withOpacity(0.3),
+                                  color: _cardBorder.withOpacity(0.3),
                                   height: 1,
                                   indent: 48,
                                 ),
@@ -1721,8 +1924,7 @@ class _DashboardState extends State<Dashboard> {
                       ),
                     ),
 
-                  // View All button ALWAYS comes AFTER the apps
-                  const SizedBox(height: 10),
+                  SizedBox(height: 10),
 
                   GestureDetector(
                     onTap: () {
@@ -1733,12 +1935,12 @@ class _DashboardState extends State<Dashboard> {
                     behavior: HitTestBehavior.opaque,
                     child: Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
+                      padding: EdgeInsets.symmetric(
                         horizontal: 12,
                         vertical: 10,
                       ),
                       decoration: BoxDecoration(
-                        color: bgLighter.withOpacity(0.5),
+                        color: _bgLighter.withOpacity(0.5),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Row(
@@ -1747,27 +1949,27 @@ class _DashboardState extends State<Dashboard> {
                             width: 28,
                             height: 28,
                             decoration: BoxDecoration(
-                              color: accentCyan.withOpacity(0.12),
+                              color: _accentCyan.withOpacity(0.12),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: Icon(
                               _othersExpanded
                                   ? Icons.keyboard_arrow_up_rounded
                                   : Icons.apps_rounded,
-                              color: accentCyan,
+                              color: _accentCyan,
                               size: 16,
                             ),
                           ),
 
-                          const SizedBox(width: 10),
+                          SizedBox(width: 10),
 
                           Expanded(
                             child: Text(
                               _othersExpanded
                                   ? "Hide Apps"
-                                  : "View All (${remainingRows.length} apps)",
-                              style: const TextStyle(
-                                color: accentCyan,
+                                  : "View All (${remainingRows.length} more apps)",
+                              style: TextStyle(
+                                color: _accentCyan,
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -1778,7 +1980,7 @@ class _DashboardState extends State<Dashboard> {
                             _othersExpanded
                                 ? Icons.keyboard_arrow_up_rounded
                                 : Icons.keyboard_arrow_down_rounded,
-                            color: accentCyan,
+                            color: _accentCyan,
                             size: 20,
                           ),
                         ],
@@ -1788,84 +1990,29 @@ class _DashboardState extends State<Dashboard> {
                 ],
 
                 if (total.isNotEmpty) ...[
-                  const Divider(color: cardBorder, height: 20),
+                  Divider(color: _cardBorder, height: 20),
                   Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text("Total screen time",
+                        Text("Total screen time",
                             style: TextStyle(
-                                color: textPrimary,
+                                color: _textPrimary,
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600)),
                         Container(
-                          padding: const EdgeInsets.symmetric(
+                          padding: EdgeInsets.symmetric(
                               horizontal: 10, vertical: 4),
                           decoration: BoxDecoration(
-                            color: Colors.greenAccent.withOpacity(0.15),
+                            color: Colors.blue.withOpacity(0.15),
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Text(total,
-                              style: const TextStyle(
-                                  color: Colors.greenAccent,
+                              style: TextStyle(
+                                  color: Colors.blue,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w700)),
                         ),
                       ]),
-                ],
-                if (othersRows.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  GestureDetector(
-                    onTap: () => {},
-                    behavior: HitTestBehavior.opaque,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
-                      decoration: BoxDecoration(
-                        color: bgLighter.withOpacity(0.5),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(children: [
-                        Container(
-                          width: 28, height: 28,
-                          decoration: BoxDecoration(
-                            color: accentCyan.withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Icon(Icons.apps_rounded,
-                              color: accentCyan, size: 16),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            "Others (${othersRows.length} "
-                                "app${othersRows.length > 1 ? 's' : ''}"
-                                " · < 1 min each)",
-                            style: const TextStyle(
-                                color: accentCyan,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ]),
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Column(
-                    children: othersRows.asMap().entries.map((entry) {
-                      final isLast = entry.key == othersRows.length - 1;
-                      return Column(
-                        children: [
-                          _appRowTile(entry.value),
-                          if (!isLast)
-                            Divider(
-                              color: cardBorder.withOpacity(0.3),
-                              height: 1,
-                              indent: 48,
-                            ),
-                        ],
-                      );
-                    }).toList(),
-                  ),
                 ],
               ],
           ]),
@@ -1882,13 +2029,13 @@ class _DashboardState extends State<Dashboard> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: bgDarkest,
+      backgroundColor: _bgDarkest,
       extendBodyBehindAppBar: true,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         leading: Padding(
-          padding: const EdgeInsets.all(8.0),
+          padding: EdgeInsets.all(8.0),
           child: GestureDetector(
             onTap: () {
               Navigator.push(
@@ -1905,9 +2052,9 @@ class _DashboardState extends State<Dashboard> {
             },
             child: Container(
               decoration: BoxDecoration(
-                color: accentCyan.withOpacity(0.1),
+                color: _accentCyan.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: accentCyan.withOpacity(0.3)),
+                border: Border.all(color: _accentCyan.withOpacity(0.3)),
               ),
               child: _profileImage != null
                   ? ClipRRect(
@@ -1920,8 +2067,8 @@ class _DashboardState extends State<Dashboard> {
                   : Center(
                 child: Text(
                   _getInitials(widget.userName),
-                  style: const TextStyle(
-                    color: accentCyan,
+                  style: TextStyle(
+                    color: _accentCyan,
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                   ),
@@ -1936,60 +2083,88 @@ class _DashboardState extends State<Dashboard> {
               : _currentIndex == 1
               ? "Wellness"
               : "My People",
-          style: const TextStyle(
-              color: textPrimary,
+          style: TextStyle(
+              color: _textPrimary,
               fontSize: 18,
               fontWeight: FontWeight.w600,
               letterSpacing: 1.0),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.notifications_none_rounded, color: textPrimary),
-            tooltip: "Notifications",
-            onPressed: () {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text("No new notifications")),
-              );
-            },
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              IconButton(
+                icon: Icon(
+                    _showNotificationsView ? Icons.close_rounded : Icons.notifications_none_rounded,
+                    color: _textPrimary
+                ),
+                tooltip: "Notifications",
+                onPressed: () {
+                  setState(() {
+                    _showNotificationsView = !_showNotificationsView;
+                  });
+                },
+              ),
+              if (_notificationCount > 0 && !_showNotificationsView)
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: Colors.redAccent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            ],
           ),
           IconButton(
-            icon: const Icon(Icons.logout_rounded, color: textPrimary),
+            icon: Icon(Icons.logout_rounded, color: _textPrimary),
             tooltip: "Sign out",
             onPressed: _signOut,
           )
         ],
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [bgDarkest, bgLighter, bgDarkest],
+            colors: [_bgDarkest, _bgLighter, _bgDarkest],
           ),
         ),
         child: SafeArea(
-          child: _currentIndex == 0
+          child: _showNotificationsView
+              ? _buildNotificationsView()
+              : (_currentIndex == 0
               ? _buildMyReportTab()
               : _currentIndex == 1
-              ? const SleepTimersTab()
+              ? SleepTimersTab()
               : LovedOnesTab(
             userEmail: widget.userEmail,
             userName: widget.userName,
-          ),
+          )),
         ),
       ),
       bottomNavigationBar: Container(
-        decoration: const BoxDecoration(
-          border: Border(top: BorderSide(color: cardBorder, width: 1)),
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: _cardBorder, width: 1)),
         ),
         child: BottomNavigationBar(
-          backgroundColor: bgDarkest,
-          selectedItemColor: accentCyan,
-          unselectedItemColor: textSecondary,
+          backgroundColor: _bgDarkest,
+          selectedItemColor: _accentCyan,
+          unselectedItemColor: _textSecondary,
           elevation: 0,
           currentIndex: _currentIndex,
-          onTap: (i) => setState(() => _currentIndex = i),
-          items: const [
+          onTap: (i) {
+            setState(() {
+              _currentIndex = i;
+              _showNotificationsView = false;
+            });
+          },
+          items: [
             BottomNavigationBarItem(
                 icon: Icon(Icons.bar_chart_rounded), label: "My Report"),
             BottomNavigationBarItem(
@@ -2002,26 +2177,153 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
+  Widget _buildNotificationsView() {
+    return Padding(
+      padding: EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                "Notifications",
+                style: TextStyle(
+                  color: _textPrimary,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              if (_notificationsList.isNotEmpty)
+                Row(
+                  children: [
+                    if (_notificationCount > 0)
+                      IconButton(
+                        icon: Icon(Icons.done_all_rounded, color: _accentCyan),
+                        tooltip: "Mark all as read",
+                        onPressed: _markAllAsRead,
+                      ),
+                    IconButton(
+                      icon: Icon(Icons.delete_sweep_rounded, color: Colors.redAccent),
+                      tooltip: "Clear all",
+                      onPressed: _deleteAllNotifs,
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          SizedBox(height: 20),
+          if (_notificationsList.isEmpty)
+            Expanded(
+              child: Center(
+                child: Text(
+                  "No notifications yet",
+                  style: TextStyle(color: _textSecondary, fontSize: 14),
+                ),
+              ),
+            )
+          else
+            Expanded(
+              child: ListView.separated(
+                itemCount: _notificationsList.length,
+                separatorBuilder: (ctx, i) => SizedBox(height: 12),
+                itemBuilder: (ctx, i) {
+                  final notif = _notificationsList[i];
+                  return Container(
+                    padding: EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: _cardBackground,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: _cardBorder),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: notif['isNew'] ? _accentCyan.withOpacity(0.15) : Colors.green.withOpacity(0.15),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                              notif['isNew'] ? Icons.person_add_rounded : Icons.check_circle_rounded,
+                              color: notif['isNew'] ? _accentCyan : Colors.green,
+                              size: 20
+                          ),
+                        ),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                notif['email'],
+                                style: TextStyle(
+                                    color: _textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              SizedBox(height: 4),
+                              Text(
+                                notif['msg'],
+                                style: TextStyle(color: _textSecondary, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (notif['isNew'])
+                              IconButton(
+                                icon: Icon(Icons.mark_email_read_rounded, color: _accentCyan, size: 20),
+                                tooltip: "Mark as read",
+                                onPressed: () => _markAsRead(notif['email'], notif['type']),
+                                constraints: BoxConstraints(),
+                                padding: EdgeInsets.all(8),
+                              ),
+                            IconButton(
+                              icon: Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 20),
+                              tooltip: "Delete",
+                              onPressed: () => _deleteNotif(notif['email'], notif['type']),
+                              constraints: BoxConstraints(),
+                              padding: EdgeInsets.all(8),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildMyReportTab() {
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(20),
       child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
 
-            const SizedBox(height: 20),
+            SizedBox(height: 20),
             _buildDateCard(),
-            const SizedBox(height: 16),
+            SizedBox(height: 16),
             _buildWeeklyChart(),
-            const SizedBox(height: 24),
+            SizedBox(height: 24),
             _buildOverviewCards(),
-            const SizedBox(height: 24),
+            SizedBox(height: 24),
 
             if (!_isAndroid) _buildIosBanner(),
 
             if (_isAndroid && _localLoaded && !_permissionGranted) ...[
               _buildPermissionCard(),
-              const SizedBox(height: 16),
+              SizedBox(height: 16),
             ],
 
             if (_isAndroid && _usingLocalData && _isToday(_selectedDay))
@@ -2032,36 +2334,36 @@ class _DashboardState extends State<Dashboard> {
               _buildLocalPastBanner(),
 
             if (!_reportLoaded && _permissionGranted)
-              const Center(
+              Center(
                 child: Padding(
                   padding: EdgeInsets.symmetric(vertical: 32),
                   child: Column(children: [
                     CircularProgressIndicator(
-                        color: accentCyan, strokeWidth: 2),
+                        color: _accentCyan, strokeWidth: 2),
                     SizedBox(height: 12),
                     Text("Loading your report…",
                         style:
-                        TextStyle(color: textSecondary, fontSize: 13)),
+                        TextStyle(color: _textSecondary, fontSize: 13)),
                   ]),
                 ),
               )
             else if (_reportLoaded)
               _reportCard(),
 
-            const SizedBox(height: 16),
+            SizedBox(height: 16),
             _buildStatusChips(),
-            const SizedBox(height: 24),
+            SizedBox(height: 24),
 
-            if (_isAndroid) const AppTimersCard(),
+            if (_isAndroid) AppTimersCard(),
 
-            const SizedBox(height: 20),
+            SizedBox(height: 20),
           ]),
     );
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// APP USAGE TIMELINE SHEET - ✅ FIXED CHART TIMING
+// APP USAGE TIMELINE SHEET
 // ─────────────────────────────────────────────────────────────────────────────
 
 class _AppUsageTimelineSheet extends StatefulWidget {
@@ -2069,7 +2371,7 @@ class _AppUsageTimelineSheet extends StatefulWidget {
   final DateTime selectedDay;
   final String dayLabel;
 
-  const _AppUsageTimelineSheet({
+  _AppUsageTimelineSheet({
     required this.row,
     required this.selectedDay,
     required this.dayLabel,
@@ -2080,6 +2382,15 @@ class _AppUsageTimelineSheet extends StatefulWidget {
 }
 
 class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
+  late final MethodChannel channel;
+
+  bool get _isDark => Theme.of(context).brightness == Brightness.dark;
+  Color get _bgDarkest => _isDark ? AppTheme.darkBgDarkest : AppTheme.lightBgDarkest;
+  Color get _bgLighter => _isDark ? AppTheme.darkBgLighter : AppTheme.lightBgLighter;
+  Color get _accentCyan => _isDark ? AppTheme.darkAccentCyan : AppTheme.lightAccentCyan;
+  Color get _textPrimary => _isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
+  Color get _textSecondary => _isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
+  Color get _cardBorder => _isDark ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
   late Future<List<Map<String, dynamic>>> _sessionsFuture;
 
   @override
@@ -2089,7 +2400,7 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
   }
 
   Future<List<Map<String, dynamic>>> _fetchAppSessions() async {
-    const channel = MethodChannel('com.example.untitled5/usage');
+    channel = MethodChannel('com.example.untitled5/usage');
     try {
       final dateKey = "${widget.selectedDay.year.toString().padLeft(4, '0')}-"
           "${widget.selectedDay.month.toString().padLeft(2, '0')}-"
@@ -2114,7 +2425,7 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
       }
       return [];
     } catch (e) {
-      print('Error fetching sessions: $e');
+      debugPrint('Error fetching sessions: $e');
       return [];
     }
   }
@@ -2123,23 +2434,22 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
   Widget build(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
-        color: bgDarkest,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        border: Border(top: BorderSide(color: cardBorder, width: 1)),
+        color: _bgDarkest,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border(top: BorderSide(color: _cardBorder, width: 1)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Header
           Padding(
-            padding: const EdgeInsets.all(16),
+            padding: EdgeInsets.all(16),
             child: Row(
               children: [
                 Expanded(
                   child: Text(
                     widget.row.appName,
-                    style: const TextStyle(
-                      color: textPrimary,
+                    style: TextStyle(
+                      color: _textPrimary,
                       fontSize: 18,
                       fontWeight: FontWeight.w700,
                     ),
@@ -2151,12 +2461,12 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                     width: 40,
                     height: 40,
                     decoration: BoxDecoration(
-                      color: bgLighter,
+                      color: _bgLighter,
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.close_rounded,
-                      color: textSecondary,
+                      color: _textSecondary,
                       size: 20,
                     ),
                   ),
@@ -2164,8 +2474,7 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
               ],
             ),
           ),
-          const Divider(color: cardBorder, height: 1),
-          // Timeline content
+          Divider(color: _cardBorder, height: 1),
           Flexible(
             child: SingleChildScrollView(
               child: FutureBuilder<List<Map<String, dynamic>>>(
@@ -2174,19 +2483,19 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return Center(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 40),
+                        padding: EdgeInsets.symmetric(vertical: 40),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
-                          children: const [
+                          children: [
                             CircularProgressIndicator(
-                              color: accentCyan,
+                              color: _accentCyan,
                               strokeWidth: 2,
                             ),
                             SizedBox(height: 12),
                             Text(
                               "Loading timeline…",
                               style: TextStyle(
-                                color: textSecondary,
+                                color: _textSecondary,
                                 fontSize: 12,
                               ),
                             ),
@@ -2198,8 +2507,8 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
 
                   if (snapshot.hasError) {
                     return Container(
-                      margin: const EdgeInsets.all(16),
-                      padding: const EdgeInsets.all(16),
+                      margin: EdgeInsets.all(16),
+                      padding: EdgeInsets.all(16),
                       decoration: BoxDecoration(
                         color: Colors.redAccent.withOpacity(0.1),
                         borderRadius: BorderRadius.circular(12),
@@ -2222,11 +2531,11 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                   if (sessions.isEmpty) {
                     return Center(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 40),
+                        padding: EdgeInsets.symmetric(vertical: 40),
                         child: Text(
                           "No sessions recorded",
                           style: TextStyle(
-                            color: textSecondary.withOpacity(0.7),
+                            color: _textSecondary.withOpacity(0.7),
                             fontSize: 13,
                           ),
                         ),
@@ -2244,22 +2553,20 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
     );
   }
 
-  // ── APP USAGE TIMELINE SHEET - ✅ FIXED CHART TIMING & HOURLY CALCULATION
-  // This section contains ONLY the fixed _buildTimelineVisualization method
   Widget _buildTimelineVisualization(List<Map<String, dynamic>> sessions) {
-    // Filter out sessions with 0 duration
+    // keep sessions shorter than 1 minute too
     final validSessions = sessions
-        .where((s) => ((s['durationMinutes'] as num?)?.toInt() ?? 0) > 0)
+        .where((s) => ((s['durationMinutes'] as num?)?.toDouble() ?? 0.0) > 0)
         .toList();
 
     if (validSessions.isEmpty) {
       return Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.all(16),
         child: Center(
           child: Text(
             "No active sessions recorded",
             style: TextStyle(
-              color: textSecondary.withOpacity(0.7),
+              color: _textSecondary.withOpacity(0.7),
               fontSize: 13,
             ),
           ),
@@ -2267,136 +2574,53 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
       );
     }
 
-    // Calculate total duration
     double totalMinutes = 0.0;
-
     for (final session in validSessions) {
-      totalMinutes +=
-          (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
+      totalMinutes += (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
     }
 
-    // ✅ FIXED v2: Corrected hourly calculation with validation & debugging
     final hourlyData = <int, double>{};
     for (int i = 0; i < 24; i++) {
       hourlyData[i] = 0.0;
     }
 
-    // DEBUG: Log all sessions
-    print('╔════════════════════════════════════════════════════════════╗');
-    print('║          SESSION DATA - HOURLY BREAKDOWN DEBUG             ║');
-    print('╚════════════════════════════════════════════════════════════╝');
-    print('Total Sessions: ${validSessions.length}');
-    print('Total Minutes: $totalMinutes');
-    print('---');
-
-    for (int i = 0; i < validSessions.length; i++) {
-      final session = validSessions[i];
-      final startMins = (session['startMinutes'] as num?)?.toInt() ?? 0;
-      final durMins = (session['durationMinutes'] as num?)?.toInt() ?? 0;
-      final endMins = startMins + durMins;
-      final startHour = startMins ~/ 60;
-      final startMinuteInHour = startMins % 60;
-      final endHour = (endMins > 0) ? ((endMins - 1) ~/ 60) : 0;
-
-      print('Session #$i: ${startHour.toString().padLeft(2, '0')}:${startMinuteInHour.toString().padLeft(2, '0')} (${startMins}m total) → ${durMins}m duration → ends at ${endMins}m');
-    }
-    print('---');
-
-    // Process each session
     for (final session in validSessions) {
-      final startMinutes =
-          (session['startMinutes'] as num?)?.toDouble() ?? 0.0;
+      final startMinutes = (session['startMinutes'] as num?)?.toDouble() ?? 0.0;
+      final durationMinutes = (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
 
-      final durationMinutes =
-          (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
-
-      // Validate session
-      if (startMinutes < 0 ||
-          startMinutes >= 1440 ||
-          durationMinutes <= 0) {
-        print(
-          '⚠️ INVALID SESSION: '
-              'start=$startMinutes, duration=$durationMinutes',
-        );
+      if (startMinutes < 0 || startMinutes >= 1440 || durationMinutes <= 0) {
         continue;
       }
 
       double endMinutes = startMinutes + durationMinutes;
-
-      // Don't allow a session beyond midnight
       if (endMinutes > 1440.0) {
         endMinutes = 1440.0;
       }
 
       double currentMinute = startMinutes;
 
-      double allocatedMinutes = 0.0;
-
-      // Distribute the session accurately across hours.
-      //
-      // Example:
-      // 8:50 PM -> 9:20 PM
-      //
-      // 20:00 hour = 10 minutes
-      // 21:00 hour = 20 minutes
-      //
       while (currentMinute < endMinutes) {
         final currentHour = (currentMinute ~/ 60);
-
-        if (currentHour >= 24) {
-          break;
-        }
+        if (currentHour >= 24) break;
 
         final hourEnd = (currentHour + 1) * 60.0;
-
         final minutesInThisHour =
-            (endMinutes < hourEnd ? endMinutes : hourEnd) -
-                currentMinute;
+            (endMinutes < hourEnd ? endMinutes : hourEnd) - currentMinute;
 
         if (minutesInThisHour > 0) {
           hourlyData[currentHour] =
-              (hourlyData[currentHour] ?? 0.0) +
-                  minutesInThisHour;
-
-          allocatedMinutes += minutesInThisHour;
+              (hourlyData[currentHour] ?? 0.0) + minutesInThisHour;
         }
-
         currentMinute += minutesInThisHour;
       }
-
-      print(
-        'SESSION: '
-            '${session['startTime']} → ${session['endTime']} '
-            'duration=${durationMinutes.toStringAsFixed(2)} min',
-      );
-
-      print(
-        'ALLOCATED: '
-            '${allocatedMinutes.toStringAsFixed(2)} min',
-      );
     }
 
-    print('---');
-    print('HOURLY DISTRIBUTION:');
-    for (int h = 0; h < 24; h++) {
-      final mins = hourlyData[h]!;
-      if (mins > 0) {
-        final bar = '█' * (mins ~/ 5).clamp(0, 20);
-        print('${h.toString().padLeft(2, '0')}:00 → ${h.toString().padLeft(2, '0')}:59 │ ${mins.toStringAsFixed(1)}m $bar');
-      }
-    }
-    print('╚════════════════════════════════════════════════════════════╝');
-
-    // Find max value for scaling (minimum 60 for sensible chart)
     final maxMinutes = hourlyData.values.isEmpty
         ? 60.0
         : hourlyData.values.reduce((a, b) => a > b ? a : b);
-    final chartMax = (maxMinutes <= 0 ? 60.0 : maxMinutes).toInt();
+    final chartMax = maxMinutes <= 0 ? 60.0 : maxMinutes;
+    final dailyAverage = (totalMinutes / 7);
 
-    // Calculate daily average (7-day average would be better with historical data)
-    final dailyAverage = (totalMinutes / 7).round();
-
-    // Format time helper
     String formatMinutes(int mins) {
       final hours = mins ~/ 60;
       final remaining = mins % 60;
@@ -2405,28 +2629,34 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
       return "${hours}h ${remaining.toString().padLeft(2, '0')}m";
     }
 
+    // Handles values under one minute (shows seconds instead of "0m")
+    String fmtPrecise(double mins) {
+      if (mins <= 0) return "0";
+      if (mins < 1) return "${(mins * 60).round().clamp(1, 59)}s";
+      return formatMinutes(mins.round());
+    }
+
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Screen Time Header
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 "Screen Time",
                 style: TextStyle(
-                  color: textSecondary,
+                  color: _textSecondary,
                   fontSize: 13,
                   fontWeight: FontWeight.w500,
                 ),
               ),
-              const SizedBox(height: 8),
+              SizedBox(height: 8),
               Text(
-                formatMinutes(totalMinutes.round()),
-                style: const TextStyle(
-                  color: textPrimary,
+                fmtPrecise(totalMinutes),
+                style: TextStyle(
+                  color: _textPrimary,
                   fontSize: 32,
                   fontWeight: FontWeight.w800,
                   letterSpacing: -0.5,
@@ -2434,19 +2664,16 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
               ),
             ],
           ),
-          const SizedBox(height: 20),
+          SizedBox(height: 20),
 
-          // ✅ FIXED: Accurate bar chart visualization
           SizedBox(
             height: 160,
             child: Stack(
               children: [
-                // Grid lines and labels
                 Positioned.fill(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Y-axis labels
                       SizedBox(
                         width: 40,
                         child: Column(
@@ -2454,17 +2681,17 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             Text(
-                              "${(chartMax / 60).toStringAsFixed(0)}h",
+                              fmtPrecise(chartMax),
                               style: TextStyle(
-                                color: textSecondary,
+                                color: _textSecondary,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
                             Text(
-                              "${(chartMax / 120).toStringAsFixed(0)}h",
+                              fmtPrecise(chartMax / 2),
                               style: TextStyle(
-                                color: textSecondary,
+                                color: _textSecondary,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w500,
                               ),
@@ -2472,7 +2699,7 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                             Text(
                               "0",
                               style: TextStyle(
-                                color: textSecondary,
+                                color: _textSecondary,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w500,
                               ),
@@ -2480,25 +2707,23 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                           ],
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      // Chart area with grid
+                      SizedBox(width: 8),
                       Expanded(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Container(height: 1, color: cardBorder.withOpacity(0.5)),
-                            Container(height: 1, color: cardBorder.withOpacity(0.5)),
-                            Container(height: 1, color: cardBorder.withOpacity(0.5)),
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
                           ],
                         ),
                       ),
                     ],
                   ),
                 ),
-                // Bars - CORRECTED: Directly index hours 0-23
                 Positioned.fill(
                   child: Padding(
-                    padding: const EdgeInsets.only(left: 48),
+                    padding: EdgeInsets.only(left: 48),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -2508,25 +2733,23 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                             ? 0.0
                             : (mins / chartMax).clamp(0.0, 1.0);
 
-                        // Color: cyan for data, dim gray for empty
                         final barColor = mins > 0
-                            ? accentCyan
-                            : accentCyan.withOpacity(0.15);
+                            ? _accentCyan
+                            : _accentCyan.withOpacity(0.15);
 
                         return Expanded(
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                            padding: EdgeInsets.symmetric(horizontal: 1.5),
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.end,
                               children: [
-                                // Show value label above bar
                                 if (mins > 0)
                                   Padding(
-                                    padding: const EdgeInsets.only(bottom: 2),
+                                    padding: EdgeInsets.only(bottom: 2),
                                     child: Text(
-                                      mins.toStringAsFixed(0),
+                                      mins < 1 ? "<1" : mins.toStringAsFixed(0),
                                       style: TextStyle(
-                                        color: accentCyan,
+                                        color: _accentCyan,
                                         fontSize: 7,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -2551,24 +2774,23 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
 
-          // X-axis time labels - EXACT ALIGNMENT
           Padding(
-            padding: const EdgeInsets.only(left: 40),
+            padding: EdgeInsets.only(left: 40),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: const [
-                Text("12 AM", style: TextStyle(color: textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
-                Text("6 AM", style: TextStyle(color: textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
-                Text("12 PM", style: TextStyle(color: textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
-                Text("6 PM", style: TextStyle(color: textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+              children: [
+                Text("12 AM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("6 AM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("12 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("6 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("11 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
               ],
             ),
           ),
-          const SizedBox(height: 20),
+          SizedBox(height: 20),
 
-          // Daily Average & Sessions Row
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -2578,16 +2800,16 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                   Text(
                     "Daily Average",
                     style: TextStyle(
-                      color: textSecondary,
+                      color: _textSecondary,
                       fontSize: 13,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   Text(
-                    formatMinutes(dailyAverage),
-                    style: const TextStyle(
-                      color: textPrimary,
+                    fmtPrecise(dailyAverage),
+                    style: TextStyle(
+                      color: _textPrimary,
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
                     ),
@@ -2600,16 +2822,16 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
                   Text(
                     "Sessions",
                     style: TextStyle(
-                      color: textSecondary,
+                      color: _textSecondary,
                       fontSize: 13,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   Text(
                     validSessions.length.toString(),
-                    style: const TextStyle(
-                      color: textPrimary,
+                    style: TextStyle(
+                      color: _textPrimary,
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
                     ),
@@ -2618,11 +2840,11 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           Text(
             "Updated today at ${DateTime.now().toString().substring(11, 16)}",
             style: TextStyle(
-              color: textSecondary,
+              color: _textSecondary,
               fontSize: 12,
               fontWeight: FontWeight.w400,
             ),
@@ -2632,10 +2854,6 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
     );
   }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// APP ROW MODEL
-// ─────────────────────────────────────────────────────────────────────────────
 
 class AppRow {
   final String packageName;

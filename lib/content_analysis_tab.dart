@@ -5,25 +5,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'ai_service.dart';
+import 'theme_manager.dart';
+import 'main.dart';
 
-// ── Local design tokens ─────────────────────────────────────────────────────
-const Color _bgDarkest = Color(0xFF040B16);
-const Color _bgLighter = Color(0xFF0F203C);
-const Color _accentCyan = Color(0xFF00D4FF);
-const Color _accentPurple = Color(0xFF9D4EDD);
-const Color _textPrimary = Colors.white;
-const Color _textSecondary = Color(0xFF8E9EBB);
-final Color _cardBg = const Color(0xFF132A4A).withOpacity(0.5);
-const Color _cardBorder = Color(0xFF1E3D6B);
+// ── Theme-aware design tokens ───────────────────────────────────────────────
 
 // ── UI Constants ────────────────────────────────────────────────────────────
-const double _cardPadding = 16;
-const double _cardBorderRadius = 18;
-const double _iconSize = 32;
-const double _spacing = 12;
-const double _iconBorderRadius = 6;
+double _cardPadding = 16;
+double _cardBorderRadius = 18;
+double _iconSize = 32;
+double _spacing = 12;
+double _iconBorderRadius = 6;
 
-const MethodChannel _channel = MethodChannel('com.example.untitled5/usage');
+MethodChannel _channel = MethodChannel('com.example.untitled5/usage');
 
 class _MidnightApp {
   final String packageName;
@@ -58,13 +52,39 @@ class _OverusedApp {
 }
 
 class SleepTimersTab extends StatefulWidget {
-  const SleepTimersTab({super.key});
+  SleepTimersTab({super.key});
 
   @override
   State<SleepTimersTab> createState() => _SleepTimersTabState();
 }
 
 class _SleepTimersTabState extends State<SleepTimersTab> {
+  bool _isDarkTheme = ThemeNotifier().isDarkTheme.value;
+
+  Color get _bgDarkest =>
+      _isDarkTheme ? AppTheme.darkBgDarkest : AppTheme.lightBgDarkest;
+  Color get _bgLighter =>
+      _isDarkTheme ? AppTheme.darkBgLighter : AppTheme.lightBgLighter;
+  Color get _accentCyan =>
+      _isDarkTheme ? AppTheme.darkAccentCyan : AppTheme.lightAccentCyan;
+  Color get _accentPurple =>
+      _isDarkTheme ? Color(0xFF9D4EDD) : Color(0xFF7B2CBF);
+  Color get _textPrimary =>
+      _isDarkTheme ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
+  Color get _textSecondary =>
+      _isDarkTheme ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
+  Color get _cardBg =>
+      _isDarkTheme ? AppTheme.darkCardBackground : AppTheme.lightCardBackground;
+  Color get _cardBorder =>
+      _isDarkTheme ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
+
+  void _onThemeChanged() {
+    if (!mounted) return;
+    setState(() {
+      _isDarkTheme = ThemeNotifier().isDarkTheme.value;
+    });
+  }
+
   // ── Midnight usage state ────────────────────────────────────────────────
   bool _midnightLoading = true;
   String _midnightError = '';
@@ -89,8 +109,15 @@ class _SleepTimersTabState extends State<SleepTimersTab> {
   @override
   void initState() {
     super.initState();
+    ThemeNotifier().isDarkTheme.addListener(_onThemeChanged);
     _loadMidnightUsage();
     _loadOverusedApps();
+  }
+
+  @override
+  void dispose() {
+    ThemeNotifier().isDarkTheme.removeListener(_onThemeChanged);
+    super.dispose();
   }
 
   // ── Data loading ─────────────────────────────────────────────────────────
@@ -154,17 +181,15 @@ class _SleepTimersTabState extends State<SleepTimersTab> {
     }
   }
 
-  /// Validates response is complete (not cut off mid-sentence)
   bool _isResponseComplete(String response) {
     if (response.isEmpty) return false;
 
-    // Check for common incomplete patterns
     final incompleteSigns = [
-      RegExp(r'\s+$'),           // Ends with spaces
-      RegExp(r'[,;:]\s*$'),      // Ends with comma/semicolon
-      RegExp(r'\.\.\.\s*$'),     // Ends with ellipsis
-      RegExp(r'\b(and|or|but)\s*$'), // Ends with conjunction
-      RegExp(r'[a-z]\s*$'),      // Ends with lowercase (usually incomplete)
+      RegExp(r'\s+$'),
+      RegExp(r'[,;:]\s*$'),
+      RegExp(r'\.\.\.\s*$'),
+      RegExp(r'\b(and|or|but)\s*$'),
+      RegExp(r'[a-z]\s*$'),
     ];
 
     for (var pattern in incompleteSigns) {
@@ -173,55 +198,43 @@ class _SleepTimersTabState extends State<SleepTimersTab> {
       }
     }
 
-    // Check if ends properly with period, question mark, or exclamation
     final lastChar = response.trim().characters.last;
     return lastChar == '.' || lastChar == '!' || lastChar == '?';
   }
 
   Future<void> _fetchAiAlert() async {
     setState(() => _aiLoading = true);
+    final appList = _midnightApps
+        .take(3)
+        .map((a) => '${a.name} (${_fmtMins(a.mins)})')
+        .join(', ');
+
     try {
-      final appList = _midnightApps
-          .take(3)
-          .map((a) => a.name)
-          .join(', ');
+      final prompt = '''
+The user was active on their phone late at night between 12:00 AM and 6:00 AM.
+Total late-night screen time: ${_fmtMins(_midnightTotalMins)}
+Specific apps used: $appList
+Sleep impact level: $_sleepImpact
 
-      final prompt =
-      '''You are a wellness coach. Create ONE complete, actionable sleep alert.
+Generate a supportive but concerning wellness insight about their late-night app usage.
 
-CONTEXT:
-- Late-night usage: ${_fmtMins(_midnightTotalMins)}
-- Top apps: $appList
-- Sleep risk: $_sleepImpact
+Rules:
+1. Mention the specific apps they spent time on late at night ($appList).
+2. Express genuine concern about how nighttime screen stimulation on these apps prevents deep, restorative sleep.
+3. Offer one concrete, calming habit to help them put these apps away before bedtime.
+4. Output EXACTLY 3 complete sentences.
+5. Do not include markdown, bullet points, asterisks, emojis, quotes, or headings.
+''';
 
-ALERT STRUCTURE (must follow exactly):
-[Impact]. [Why]. [Action].
+      String text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 160);
 
-RULES:
-1. [Impact]: State how this affects sleep (1 sentence, specific number)
-2. [Why]: Explain mechanism briefly (1 sentence, one cause)
-3. [Action]: Give ONE concrete thing to do NOW (1 sentence, specific)
-4. Total: Exactly 3 sentences, under 60 words
-5. Start with "Your X minutes..." 
-6. End with action verb (Close, Put, Do, etc.)
-7. NO markdown, NO bullet points, NO lists
-8. COMPLETE sentences only
-
-EXAMPLES THAT WORK:
-"Your 85 minutes of late-night usage delays sleep by 30 minutes. Blue light from TikTok suppresses melatonin production. Close the app now and do 5 minutes of box breathing."
-
-"Your 120 minutes of evening screen time reduces sleep quality by 40%. Reddit's variable rewards trigger dopamine spikes. Put your phone down immediately and take a 15-minute walk outside."''';
-
-      String text = await AiService.generate(prompt, temperature: 0.4, maxTokens: 100);
-
-      // If response is incomplete, retry with more tokens
       int attempts = 0;
       while (!_isResponseComplete(text) && attempts < 2) {
-        text = await AiService.generate(prompt, temperature: 0.4, maxTokens: 120);
+        text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 190);
         attempts++;
       }
 
-      text = text.trim().replaceAll(RegExp(r'[•\-*\n]'), '').trim();
+      text = text.trim().replaceAll(RegExp(r'[•\-*\n"]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
       if (!mounted) return;
       setState(() {
@@ -230,8 +243,12 @@ EXAMPLES THAT WORK:
       });
     } catch (_) {
       if (mounted) {
+        final topAppNames = _midnightApps.isNotEmpty
+            ? _midnightApps.take(2).map((a) => a.name).join(' and ')
+            : 'your phone';
         setState(() {
-          _aiAlert = 'Your late-night usage delays sleep by 25-40 minutes. Blue light suppresses melatonin and disrupts your circadian rhythm. Close your apps now and do 5 minutes of deep breathing exercises.';
+          _aiAlert =
+          'Staying active on $topAppNames after midnight stimulates your nervous system and delays essential melatonin production. Spending ${_fmtMins(_midnightTotalMins)} during restorative sleep hours can cause noticeable daytime fatigue and weakened focus tomorrow. Try disconnecting from these apps at least 45 minutes before going to bed to give your mind time to settle.';
           _aiLoading = false;
         });
       }
@@ -254,29 +271,38 @@ EXAMPLES THAT WORK:
       final icons = Map<String, dynamic>.from(json['icons'] ?? {});
       final apps = <_OverusedApp>[];
 
+      const int dailyLimitMins = 180; // 3 hours limit
+
       for (var item in appsJson) {
         final m = Map<String, dynamic>.from(item as Map);
         final pkg = m['packageName'] as String? ?? '';
-        final totalMins = (m['totalMins'] as num?)?.toInt() ?? 0;
-        final limitMins = (m['limitMins'] as num?)?.toInt() ?? 0;
-        final overMins = (m['overMins'] as num?)?.toInt() ?? 0;
+        int totalMins = (m['totalMins'] as num?)?.toInt() ??
+            (m['durationMins'] as num?)?.toInt() ??
+            0;
+
+        if (totalMins == 0 && (m['overMins'] as num?) != null) {
+          totalMins = dailyLimitMins + (m['overMins'] as num).toInt();
+        }
+
         final usageTimesRaw = (m['usageTimes'] as List? ?? []);
         final usageTimes = usageTimesRaw.cast<String>().toList();
 
-        if (overMins > 0) {
+        // Count as overused if app usage is 3 hours or more (180+ mins)
+        if (totalMins >= dailyLimitMins) {
+          final overMins = totalMins - dailyLimitMins;
           final iconBytes = await _getIconCached(pkg, icons);
           apps.add(_OverusedApp(
             packageName: pkg,
             name: m['displayName'] as String? ?? pkg,
             totalMins: totalMins,
-            limitMins: limitMins,
+            limitMins: dailyLimitMins,
             overMins: overMins,
             usageTimes: usageTimes,
             icon: iconBytes,
           ));
         }
       }
-      apps.sort((a, b) => b.overMins.compareTo(a.overMins));
+      apps.sort((a, b) => b.totalMins.compareTo(a.totalMins));
 
       if (!mounted) return;
       setState(() {
@@ -308,49 +334,37 @@ EXAMPLES THAT WORK:
 
   Future<void> _fetchOverusedAiAlert() async {
     setState(() => _overusedAiLoading = true);
+    final appDetails = _overusedApps
+        .take(3)
+        .map((a) => '${a.name} (${_fmtMins(a.totalMins)})')
+        .join(', ');
+    final totalOver = _overusedApps.fold<int>(0, (sum, a) => sum + a.overMins);
+
     try {
-      final appList = _overusedApps
-          .take(2)
-          .map((a) => a.name)
-          .join(', ');
-      final totalOver = _overusedApps.fold<int>(0, (sum, a) => sum + a.overMins);
+      final prompt = '''
+The user has spent more than 3 hours on specific apps today, crossing their healthy 3-hour daily threshold.
+Overused apps (3+ hours each): $appDetails
+Total excess screen time: ${_fmtMins(totalOver)}
 
-      final prompt =
-      '''You are a supportive wellness coach. Create ONE encouraging action plan.
+Generate a helpful and direct digital wellness insight regarding these overused apps.
 
-SITUATION:
-- Apps exceeded limits: $appList
-- Total overuse: ${_fmtMins(totalOver)}
-- User needs encouragement + concrete action
+Rules:
+1. Mention the specific apps by name and note that they exceeded the 3-hour daily limit ($appDetails).
+2. Express concern about the impact prolonged screen time on these apps has on digital fatigue, eye strain, and daily productivity.
+3. Give one concrete strategy to cap or break up time spent on these apps tomorrow.
+4. Output EXACTLY 3 complete sentences.
+5. Do not include markdown, bullet points, asterisks, emojis, quotes, or headings.
+''';
 
-ACTION PLAN STRUCTURE (follow exactly):
-[Acknowledge]. [Tomorrow action].
+      String text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 160);
 
-RULES:
-1. [Acknowledge]: Recognize their awareness (1 sentence, positive)
-2. [Tomorrow action]: Give ONE specific habit (1 sentence, concrete)
-3. Total: Exactly 2 sentences, under 45 words
-4. Start with something positive
-5. End with tomorrow's specific action
-6. NO markdown, NO bullet points, NO lists
-7. COMPLETE sentences only
-8. Examples: "set alarm," "close at X time," "use timer," "take walk"
-
-EXAMPLES THAT WORK:
-"Tracking your usage shows real self-awareness. Tomorrow, set a 10-minute warning alarm before each app limit closes, then close the app and take 3 deep breaths."
-
-"You're already catching your patterns—that's the hardest step. Tomorrow, when any app approaches its limit, immediately close it and walk outside for 2 minutes."''';
-
-      String text = await AiService.generate(prompt, temperature: 0.4, maxTokens: 95);
-
-      // If response is incomplete, retry with more tokens
       int attempts = 0;
       while (!_isResponseComplete(text) && attempts < 2) {
-        text = await AiService.generate(prompt, temperature: 0.4, maxTokens: 110);
+        text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 190);
         attempts++;
       }
 
-      text = text.trim().replaceAll(RegExp(r'[•\-*\n]'), '').trim();
+      text = text.trim().replaceAll(RegExp(r'[•\-*\n"]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
       if (!mounted) return;
       setState(() {
@@ -359,8 +373,12 @@ EXAMPLES THAT WORK:
       });
     } catch (_) {
       if (mounted) {
+        final topNames = _overusedApps.isNotEmpty
+            ? _overusedApps.take(2).map((a) => a.name).join(' and ')
+            : 'selected apps';
         setState(() {
-          _overusedAiAlert = 'You\'re tracking your habits—that\'s the hardest part. Tomorrow, set a 10-minute alarm before each app limit hits, then close the app and do 3 deep breaths instead.';
+          _overusedAiAlert =
+          'You have exceeded the 3-hour limit on $topNames today, spending substantial time immersed in high-stimulation screen activity. Accumulating this much screen time can lead to digital eye strain, posture fatigue, and reduced cognitive focus. Consider setting a strict 30-minute session cap tomorrow and scheduling a short offline break between uses.';
           _overusedAiLoading = false;
         });
       }
@@ -464,9 +482,9 @@ EXAMPLES THAT WORK:
             minHeight: 6,
           ),
         ),
-        const SizedBox(height: 4),
+        SizedBox(height: 4),
         Text(
-          "${(percentage * 100).toStringAsFixed(0)}% of daily limit",
+          "${(percentage * 100).toStringAsFixed(0)}% of 3-hour limit",
           style: TextStyle(
             color: color,
             fontSize: 10,
@@ -479,20 +497,20 @@ EXAMPLES THAT WORK:
 
   Widget _buildOveruseBadge(_OverusedApp app) {
     final ratio = app.overMins / app.limitMins;
-    if (ratio < 0.5) return const SizedBox.shrink();
+    if (ratio < 0.25) return SizedBox.shrink();
 
     return Positioned(
       right: 8,
       top: 8,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 3),
         decoration: BoxDecoration(
-          color: ratio > 1 ? Colors.redAccent : Colors.orangeAccent,
+          color: ratio > 0.5 ? Colors.redAccent : Colors.orangeAccent,
           borderRadius: BorderRadius.circular(6),
         ),
         child: Text(
-          ratio > 1 ? "⚠️ Critical" : "⚡ High",
-          style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w700),
+          ratio > 0.5 ? "⚠️ 4.5h+ Exceeded" : "⚡ Over 3h",
+          style: TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w700),
         ),
       ),
     );
@@ -502,7 +520,7 @@ EXAMPLES THAT WORK:
     final displayApps = _showAllOverusedApps ? _overusedApps : _overusedApps.take(3).toList();
 
     return Container(
-      padding: const EdgeInsets.all(_cardPadding),
+      padding: EdgeInsets.all(_cardPadding),
       decoration: BoxDecoration(
         color: _cardBg,
         borderRadius: BorderRadius.circular(_cardBorderRadius),
@@ -517,26 +535,26 @@ EXAMPLES THAT WORK:
               color: Colors.redAccent.withOpacity(0.15),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(Icons.trending_up_rounded, color: Colors.redAccent, size: 20),
+            child: Icon(Icons.trending_up_rounded, color: Colors.redAccent, size: 20),
           ),
-          const SizedBox(width: _spacing),
+          SizedBox(width: _spacing),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("Full Day Overused Apps",
+                Text("Full Day Overused Apps (3h+)",
                     style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w700)),
                 Text(
-                  "${_overusedApps.length} app${_overusedApps.length != 1 ? 's' : ''} exceeded limit today",
-                  style: const TextStyle(color: _textSecondary, fontSize: 11),
+                  "${_overusedApps.length} app${_overusedApps.length != 1 ? 's' : ''} exceeded the 3-hour limit today",
+                  style: TextStyle(color: _textSecondary, fontSize: 11),
                 ),
               ],
             ),
           ),
         ]),
-        const SizedBox(height: 16),
+        SizedBox(height: 16),
         if (_overusedLoading)
-          const Center(
+          Center(
             child: Padding(
               padding: EdgeInsets.symmetric(vertical: 20),
               child: CircularProgressIndicator(color: Colors.redAccent, strokeWidth: 2),
@@ -544,28 +562,28 @@ EXAMPLES THAT WORK:
           )
         else if (_overusedError.isNotEmpty)
           Row(children: [
-            const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 16),
-            const SizedBox(width: 8),
+            Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 16),
+            SizedBox(width: 8),
             Expanded(
-              child: Text(_overusedError, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+              child: Text(_overusedError, style: TextStyle(color: Colors.redAccent, fontSize: 12)),
             ),
           ])
         else if (_overusedApps.isEmpty)
-            const Padding(
+            Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
               child: Text(
-                "Great! No apps exceeded their daily limits today. Keep up the balance! 🎉",
+                "Great! No apps were used for more than 3 hours today. Keep up the balance! 🎉",
                 style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.5),
               ),
             )
           else ...[
               ...displayApps.map((app) {
                 return Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
+                  padding: EdgeInsets.only(bottom: 14),
                   child: Stack(
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(12),
+                        padding: EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: Colors.redAccent.withOpacity(0.08),
                           borderRadius: BorderRadius.circular(12),
@@ -585,30 +603,32 @@ EXAMPLES THAT WORK:
                                   width: _iconSize,
                                   height: _iconSize,
                                   decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(_iconBorderRadius)),
-                                  child: const Icon(Icons.android_rounded, color: _textSecondary, size: 16),
+                                  child: Icon(Icons.android_rounded, color: _textSecondary, size: 16),
                                 ),
-                              const SizedBox(width: _spacing),
+                              SizedBox(width: _spacing),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
                                       app.name,
-                                      style: const TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w600),
+                                      style: TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w600),
                                       overflow: TextOverflow.ellipsis,
                                     ),
-                                    const SizedBox(height: 2),
+                                    SizedBox(height: 2),
                                     Text(
-                                      "Over by ${_fmtMins(app.overMins)}",
-                                      style: const TextStyle(color: Colors.redAccent, fontSize: 11, fontWeight: FontWeight.w600),
+                                      app.overMins > 0
+                                          ? "Over 3h by ${_fmtMins(app.overMins)}"
+                                          : "Reached 3-hour limit",
+                                      style: TextStyle(color: Colors.redAccent, fontSize: 11, fontWeight: FontWeight.w600),
                                     ),
                                   ],
                                 ),
                               ),
                             ]),
-                            const SizedBox(height: 10),
+                            SizedBox(height: 10),
                             Container(
-                              padding: const EdgeInsets.all(8),
+                              padding: EdgeInsets.all(8),
                               decoration: BoxDecoration(
                                 color: _bgDarkest,
                                 borderRadius: BorderRadius.circular(8),
@@ -619,8 +639,8 @@ EXAMPLES THAT WORK:
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
-                                        const Text("Used", style: TextStyle(color: _textSecondary, fontSize: 10)),
-                                        Text(_fmtMins(app.totalMins), style: const TextStyle(color: _textPrimary, fontSize: 12, fontWeight: FontWeight.w700)),
+                                        Text("Used", style: TextStyle(color: _textSecondary, fontSize: 10)),
+                                        Text(_fmtMins(app.totalMins), style: TextStyle(color: _textPrimary, fontSize: 12, fontWeight: FontWeight.w700)),
                                       ],
                                     ),
                                   ),
@@ -629,8 +649,8 @@ EXAMPLES THAT WORK:
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.center,
                                       children: [
-                                        const Text("Limit", style: TextStyle(color: _textSecondary, fontSize: 10)),
-                                        Text(_fmtMins(app.limitMins), style: const TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w700)),
+                                        Text("Limit", style: TextStyle(color: _textSecondary, fontSize: 10)),
+                                        Text("3h 00m", style: TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w700)),
                                       ],
                                     ),
                                   ),
@@ -639,21 +659,21 @@ EXAMPLES THAT WORK:
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.end,
                                       children: [
-                                        const Text("Over", style: TextStyle(color: _textSecondary, fontSize: 10)),
-                                        Text(_fmtMins(app.overMins), style: const TextStyle(color: Colors.redAccent, fontSize: 12, fontWeight: FontWeight.w700)),
+                                        Text("Over", style: TextStyle(color: _textSecondary, fontSize: 10)),
+                                        Text(_fmtMins(app.overMins), style: TextStyle(color: Colors.redAccent, fontSize: 12, fontWeight: FontWeight.w700)),
                                       ],
                                     ),
                                   ),
                                 ],
                               ),
                             ),
-                            const SizedBox(height: 10),
+                            SizedBox(height: 10),
                             _buildUsageProgress(app),
                             if (app.usageTimes.isNotEmpty) ...[
-                              const SizedBox(height: 8),
+                              SizedBox(height: 8),
                               Text(
                                 "Usage times: ${app.usageTimes.take(3).map(_formatUsageTime).join(', ')}${app.usageTimes.length > 3 ? '...' : ''}",
-                                style: const TextStyle(color: _textSecondary, fontSize: 10),
+                                style: TextStyle(color: _textSecondary, fontSize: 10),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                               ),
@@ -673,7 +693,7 @@ EXAMPLES THAT WORK:
                     setState(() => _showAllOverusedApps = !_showAllOverusedApps);
                   },
                   child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    padding: EdgeInsets.symmetric(vertical: 10),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -682,20 +702,20 @@ EXAMPLES THAT WORK:
                           color: _accentCyan,
                           size: 20,
                         ),
-                        const SizedBox(width: 6),
+                        SizedBox(width: 6),
                         Text(
                           _showAllOverusedApps
                               ? "Show Less"
                               : "Show ${_overusedApps.length - 3} More App${_overusedApps.length - 3 > 1 ? 's' : ''}",
-                          style: const TextStyle(color: _accentCyan, fontWeight: FontWeight.w600, fontSize: 12),
+                          style: TextStyle(color: _accentCyan, fontWeight: FontWeight.w600, fontSize: 12),
                         ),
                       ],
                     ),
                   ),
                 ),
-              const SizedBox(height: 6),
+              SizedBox(height: 6),
               Container(
-                padding: const EdgeInsets.all(14),
+                padding: EdgeInsets.all(14),
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
@@ -713,15 +733,15 @@ EXAMPLES THAT WORK:
                   children: [
                     Row(children: [
                       Container(
-                        padding: const EdgeInsets.all(8),
+                        padding: EdgeInsets.all(8),
                         decoration: BoxDecoration(
                           color: _accentCyan.withOpacity(0.2),
                           borderRadius: BorderRadius.circular(8),
                         ),
-                        child: const Icon(Icons.lightbulb_outline_rounded, color: _accentCyan, size: 16),
+                        child: Icon(Icons.lightbulb_outline_rounded, color: _accentCyan, size: 16),
                       ),
-                      const SizedBox(width: _spacing),
-                      const Expanded(
+                      SizedBox(width: _spacing),
+                      Expanded(
                         child: Text(
                           "Usage Insight",
                           style: TextStyle(
@@ -733,9 +753,9 @@ EXAMPLES THAT WORK:
                         ),
                       ),
                     ]),
-                    const SizedBox(height: 10),
+                    SizedBox(height: 10),
                     if (_overusedAiLoading)
-                      const Padding(
+                      Padding(
                         padding: EdgeInsets.symmetric(vertical: 8),
                         child: SizedBox(
                           height: 16,
@@ -748,7 +768,7 @@ EXAMPLES THAT WORK:
                     else
                       Text(
                         _overusedAiAlert.isEmpty ? "Analyzing your usage patterns…" : _overusedAiAlert,
-                        style: const TextStyle(
+                        style: TextStyle(
                           color: _textPrimary,
                           fontSize: 12.5,
                           height: 1.6,
@@ -766,7 +786,7 @@ EXAMPLES THAT WORK:
   Widget _buildMidnightCard() {
     final colors = _impactColors(_sleepImpact);
     return Container(
-      padding: const EdgeInsets.all(_cardPadding),
+      padding: EdgeInsets.all(_cardPadding),
       decoration: BoxDecoration(
         color: _cardBg,
         borderRadius: BorderRadius.circular(_cardBorderRadius),
@@ -781,26 +801,26 @@ EXAMPLES THAT WORK:
               color: _accentPurple.withOpacity(0.15),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(Icons.bedtime_rounded, color: _accentPurple, size: 20),
+            child: Icon(Icons.bedtime_rounded, color: _accentPurple, size: 20),
           ),
-          const SizedBox(width: _spacing),
+          SizedBox(width: _spacing),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("Since Midnight",
+                Text("Since Midnight",
                     style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w700)),
                 Text(
                   _windowLabel.isEmpty ? "12:00 AM onwards" : _windowLabel,
-                  style: const TextStyle(color: _textSecondary, fontSize: 11),
+                  style: TextStyle(color: _textSecondary, fontSize: 11),
                 ),
               ],
             ),
           ),
         ]),
-        const SizedBox(height: 16),
+        SizedBox(height: 16),
         if (_midnightLoading)
-          const Center(
+          Center(
             child: Padding(
               padding: EdgeInsets.symmetric(vertical: 20),
               child: CircularProgressIndicator(color: _accentCyan, strokeWidth: 2),
@@ -808,10 +828,10 @@ EXAMPLES THAT WORK:
           )
         else if (_midnightError.isNotEmpty)
           Row(children: [
-            const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 16),
-            const SizedBox(width: 8),
+            Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 16),
+            SizedBox(width: 8),
             Expanded(
-              child: Text(_midnightError, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+              child: Text(_midnightError, style: TextStyle(color: Colors.redAccent, fontSize: 12)),
             ),
           ])
         else ...[
@@ -820,17 +840,17 @@ EXAMPLES THAT WORK:
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text("Total time on phone", style: TextStyle(color: _textSecondary, fontSize: 11)),
-                    const SizedBox(height: 4),
+                    Text("Total time on phone", style: TextStyle(color: _textSecondary, fontSize: 11)),
+                    SizedBox(height: 4),
                     Text(
                       _midnightTotalMins == 0 ? "0m" : _fmtMins(_midnightTotalMins),
-                      style: const TextStyle(color: _textPrimary, fontSize: 22, fontWeight: FontWeight.w800),
+                      style: TextStyle(color: _textPrimary, fontSize: 22, fontWeight: FontWeight.w800),
                     ),
                   ],
                 ),
               ),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
                   color: colors.$2,
                   borderRadius: BorderRadius.circular(20),
@@ -842,9 +862,9 @@ EXAMPLES THAT WORK:
                 ),
               ),
             ]),
-            const SizedBox(height: 16),
+            SizedBox(height: 16),
             if (_midnightApps.isEmpty)
-              const Padding(
+              Padding(
                 padding: EdgeInsets.symmetric(vertical: 6),
                 child: Text(
                   "No phone usage recorded since midnight. Great job resting!",
@@ -852,9 +872,9 @@ EXAMPLES THAT WORK:
                 ),
               )
             else ...[
-              const Divider(color: _cardBorder, height: 20),
+              Divider(color: _cardBorder, height: 20),
               ..._midnightApps.map((a) => Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
+                padding: EdgeInsets.symmetric(vertical: 6),
                 child: Row(children: [
                   if (a.icon != null)
                     ClipRRect(
@@ -866,26 +886,26 @@ EXAMPLES THAT WORK:
                       width: 30,
                       height: 30,
                       decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(_iconBorderRadius)),
-                      child: const Icon(Icons.android_rounded, color: _textSecondary, size: 16),
+                      child: Icon(Icons.android_rounded, color: _textSecondary, size: 16),
                     ),
-                  const SizedBox(width: _spacing),
+                  SizedBox(width: _spacing),
                   Expanded(
                     child: Text(
                       a.name,
-                      style: const TextStyle(color: _textPrimary, fontSize: 12.5, fontWeight: FontWeight.w500),
+                      style: TextStyle(color: _textPrimary, fontSize: 12.5, fontWeight: FontWeight.w500),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
                   Text(
                     _fmtMins(a.mins),
-                    style: const TextStyle(color: _accentPurple, fontSize: 12, fontWeight: FontWeight.w700),
+                    style: TextStyle(color: _accentPurple, fontSize: 12, fontWeight: FontWeight.w700),
                   ),
                 ]),
               )),
             ],
-            const SizedBox(height: 18),
+            SizedBox(height: 18),
             Container(
-              padding: const EdgeInsets.all(14),
+              padding: EdgeInsets.all(14),
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
@@ -903,15 +923,15 @@ EXAMPLES THAT WORK:
                 children: [
                   Row(children: [
                     Container(
-                      padding: const EdgeInsets.all(8),
+                      padding: EdgeInsets.all(8),
                       decoration: BoxDecoration(
                         color: _accentPurple.withOpacity(0.2),
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: const Icon(Icons.psychology_rounded, color: _accentPurple, size: 16),
+                      child: Icon(Icons.psychology_rounded, color: _accentPurple, size: 16),
                     ),
-                    const SizedBox(width: _spacing),
-                    const Expanded(
+                    SizedBox(width: _spacing),
+                    Expanded(
                       child: Text(
                         "Wellness Insight",
                         style: TextStyle(
@@ -923,9 +943,9 @@ EXAMPLES THAT WORK:
                       ),
                     ),
                   ]),
-                  const SizedBox(height: 10),
+                  SizedBox(height: 10),
                   if (_aiLoading)
-                    const Padding(
+                    Padding(
                       padding: EdgeInsets.symmetric(vertical: 8),
                       child: SizedBox(
                         height: 16,
@@ -938,7 +958,7 @@ EXAMPLES THAT WORK:
                   else
                     Text(
                       _aiAlert.isEmpty ? "Monitoring your sleep patterns…" : _aiAlert,
-                      style: const TextStyle(
+                      style: TextStyle(
                         color: _textPrimary,
                         fontSize: 12.5,
                         height: 1.6,
@@ -962,13 +982,13 @@ EXAMPLES THAT WORK:
         await Future.wait([_loadMidnightUsage(), _loadOverusedApps()]);
       },
       child: SingleChildScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(16),
+        physics: AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           _buildMidnightCard(),
-          const SizedBox(height: 16),
+          SizedBox(height: 16),
           _buildOverusedAppsCard(),
-          const SizedBox(height: 20),
+          SizedBox(height: 20),
         ]),
       ),
     );

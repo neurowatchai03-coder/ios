@@ -12,7 +12,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
-import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import android.content.ComponentName
 import android.content.pm.PackageManager
 import androidx.core.app.ActivityCompat
@@ -39,7 +38,6 @@ class MainActivity : FlutterActivity() {
     private var alertReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
         super.onCreate(savedInstanceState)
         Log.d(TAG, "✅ MainActivity onCreate")
 

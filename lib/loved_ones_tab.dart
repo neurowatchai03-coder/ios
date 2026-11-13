@@ -6,18 +6,11 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'services/email_service.dart';
+import 'theme_manager.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// THEME CONSTANTS
+// THEME COLORS
 // ─────────────────────────────────────────────────────────────────────────────
-const Color _bgDarkest = Color(0xFF040B16);
-const Color _bgLighter = Color(0xFF0F203C);
-const Color _accentCyan = Color(0xFF00D4FF);
-const Color _accentPurple = Color(0xFF9D4EDD);
-const Color _textPrimary = Colors.white;
-const Color _textSecondary = Color(0xFF8E9EBB);
-final Color _cardBg = const Color(0xFF132A4A).withOpacity(0.5);
-const Color _cardBorder = Color(0xFF1E3D6B);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SHARED MODELS
@@ -38,7 +31,7 @@ class AppRow {
   final Uint8List? iconBytes;
   final int durationMs;
 
-  const AppRow({
+  AppRow({
     required this.packageName,
     required this.appName,
     required this.duration,
@@ -55,7 +48,7 @@ class ChipData {
   final String statusText;
   final StatusLevel level;
 
-  const ChipData({
+  ChipData({
     required this.icon,
     required this.iconColor,
     required this.iconBg,
@@ -69,7 +62,7 @@ class SharerInfo {
   final String email;
   final String name;
   final ShareStatus status;
-  const SharerInfo({required this.email, required this.name, required this.status});
+  SharerInfo({required this.email, required this.name, required this.status});
 }
 
 class ShareRequestInfo {
@@ -78,7 +71,7 @@ class ShareRequestInfo {
   final ShareStatus status;
   final RelationshipAction action;
 
-  const ShareRequestInfo({
+  ShareRequestInfo({
     required this.email,
     required this.name,
     required this.status,
@@ -94,7 +87,7 @@ class LovedOnesTab extends StatefulWidget {
   final String userEmail;
   final String userName;
 
-  const LovedOnesTab({
+  LovedOnesTab({
     super.key,
     required this.userEmail,
     required this.userName,
@@ -105,6 +98,47 @@ class LovedOnesTab extends StatefulWidget {
 }
 
 class _LovedOnesTabState extends State<LovedOnesTab> {
+  // Theme-aware colors. These follow the global Profile theme toggle.
+  Color get _bgDarkest =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgDarkest
+          : AppTheme.lightBgDarkest;
+
+  Color get _bgLighter =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkBgLighter
+          : AppTheme.lightBgLighter;
+
+  Color get _accentCyan =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkAccentCyan
+          : AppTheme.lightAccentCyan;
+
+  Color get _accentPurple =>
+      Theme.of(context).brightness == Brightness.dark
+          ? Color(0xFF9D4EDD)
+          : Color(0xFF7B2CBF);
+
+  Color get _textPrimary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextPrimary
+          : AppTheme.lightTextPrimary;
+
+  Color get _textSecondary =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkTextSecondary
+          : AppTheme.lightTextSecondary;
+
+  Color get _cardBg =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBackground
+          : AppTheme.lightCardBackground;
+
+  Color get _cardBorder =>
+      Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.darkCardBorder
+          : AppTheme.lightCardBorder;
+
   final _emailsInput = TextEditingController();
 
   Future<String> _getUserName(String email) async {
@@ -205,7 +239,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
   String _formatDate(DateTime date) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final yesterday = today.subtract(const Duration(days: 1));
+    final yesterday = today.subtract(Duration(days: 1));
     final targetDate = DateTime(date.year, date.month, date.day);
 
     if (targetDate == today) return "Today";
@@ -213,7 +247,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     return "${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
   }
 
-  static const Map<String, int> _monthAbbrev = {
+  static Map<String, int> _monthAbbrev = {
     'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
     'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
   };
@@ -874,7 +908,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text("Unable to update request."),
           ),
         );
@@ -928,7 +962,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text("Stopped viewing their report."),
           ),
         );
@@ -936,7 +970,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text("Unable to stop viewing report."),
           ),
         );
@@ -986,7 +1020,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text("Stopped sharing your report."),
           ),
         );
@@ -994,7 +1028,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text("Unable to stop sharing."),
           ),
         );
@@ -1162,14 +1196,14 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
   InputDecoration _dec(String label, IconData icon, {Widget? suffix}) =>
       InputDecoration(
         labelText: label,
-        labelStyle: const TextStyle(color: _textSecondary),
+        labelStyle: TextStyle(color: _textSecondary),
         prefixIcon: Icon(icon, color: _accentCyan, size: 20),
         suffixIcon: suffix,
         filled: true,
         fillColor: _cardBg,
-        contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: _cardBorder)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: _accentCyan, width: 1.5)),
+        contentPadding: EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: _cardBorder)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: _accentCyan, width: 1.5)),
       );
 
   Widget _appRowTile(AppRow row) {
@@ -1180,17 +1214,17 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     } else {
       icon = Container(width: 36, height: 36,
           decoration: BoxDecoration(color: _cardBorder, borderRadius: BorderRadius.circular(8)),
-          child: const Icon(Icons.android_rounded, color: _textSecondary, size: 20));
+          child: Icon(Icons.android_rounded, color: _textSecondary, size: 20));
     }
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: EdgeInsets.symmetric(vertical: 6),
       child: Row(children: [
-        icon, const SizedBox(width: 12),
-        Expanded(child: Text(row.appName, style: const TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w500), overflow: TextOverflow.ellipsis)),
+        icon, SizedBox(width: 12),
+        Expanded(child: Text(row.appName, style: TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w500), overflow: TextOverflow.ellipsis)),
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          padding: EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(20)),
-          child: Text(row.duration, style: const TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w600)),
+          child: Text(row.duration, style: TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w600)),
         ),
       ]),
     );
@@ -1220,7 +1254,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     final isEmpty = rows.isEmpty && _isEmptyReport(rawReport);
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: _cardBg,
         borderRadius: BorderRadius.circular(16),
@@ -1228,76 +1262,76 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          const Icon(Icons.bar_chart_rounded, color: _accentCyan, size: 18),
-          const SizedBox(width: 8),
-          Expanded(child: Text(title, style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
+          Icon(Icons.bar_chart_rounded, color: _accentCyan, size: 18),
+          SizedBox(width: 8),
+          Expanded(child: Text(title, style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
           if (lastUpdated.isNotEmpty)
             Text(lastUpdated.length > 19 ? lastUpdated.substring(0, 19) : lastUpdated,
-                style: const TextStyle(color: _textSecondary, fontSize: 10)),
+                style: TextStyle(color: _textSecondary, fontSize: 10)),
         ]),
-        const Divider(color: _cardBorder, height: 20),
+        Divider(color: _cardBorder, height: 20),
         if (isEmpty)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 16),
+            padding: EdgeInsets.symmetric(vertical: 16),
             child: Center(child: Column(children: [
               Container(width: 56, height: 56, decoration: BoxDecoration(color: _accentPurple.withOpacity(0.1), shape: BoxShape.circle),
-                  child: const Icon(Icons.smartphone_rounded, color: _accentPurple, size: 28)),
-              const SizedBox(height: 12),
-              const Text("No usage recorded this day", style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 6),
-              const Padding(padding: EdgeInsets.symmetric(horizontal: 16),
+                  child: Icon(Icons.smartphone_rounded, color: _accentPurple, size: 28)),
+              SizedBox(height: 12),
+              Text("No usage recorded this day", style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+              SizedBox(height: 6),
+              Padding(padding: EdgeInsets.symmetric(horizontal: 16),
                   child: Text("The device was either not used or the tracker was not running on this day.",
                       textAlign: TextAlign.center, style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.5))),
             ])),
           )
         else if (mainRows.isEmpty && othersRows.isEmpty && rawReport.isNotEmpty)
-          Padding(padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(rawReport, style: const TextStyle(color: _textPrimary, fontSize: 13, height: 1.6, fontFamily: "monospace")))
+          Padding(padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text(rawReport, style: TextStyle(color: _textPrimary, fontSize: 13, height: 1.6, fontFamily: "monospace")))
         else ...[
             if (mainRows.isEmpty)
-              const Padding(padding: EdgeInsets.symmetric(vertical: 6),
+              Padding(padding: EdgeInsets.symmetric(vertical: 6),
                   child: Text("No apps used for 1+ minute yet today.", style: TextStyle(color: _textSecondary, fontSize: 12)))
             else
               ...mainRows.map(_appRowTile),
             if (total.isNotEmpty) ...[
-              const Divider(color: _cardBorder, height: 20),
+              Divider(color: _cardBorder, height: 20),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text("Total screen time", style: TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w600)),
+                Text("Total screen time", style: TextStyle(color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w600)),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(20)),
-                  child: Text(total, style: const TextStyle(color: _accentCyan, fontSize: 13, fontWeight: FontWeight.w700)),
+                  child: Text(total, style: TextStyle(color: _accentCyan, fontSize: 13, fontWeight: FontWeight.w700)),
                 ),
               ]),
             ],
             if (othersRows.isNotEmpty) ...[
-              const SizedBox(height: 10),
+              SizedBox(height: 10),
               GestureDetector(
                 onTap: onToggleOthers,
                 behavior: HitTestBehavior.opaque,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   decoration: BoxDecoration(color: _accentPurple.withOpacity(0.1), borderRadius: BorderRadius.circular(12)),
                   child: Row(children: [
                     Container(width: 28, height: 28,
                         decoration: BoxDecoration(color: _accentPurple.withOpacity(0.2), borderRadius: BorderRadius.circular(8)),
-                        child: const Icon(Icons.apps_rounded, color: _accentPurple, size: 16)),
-                    const SizedBox(width: 10),
+                        child: Icon(Icons.apps_rounded, color: _accentPurple, size: 16)),
+                    SizedBox(width: 10),
                     Expanded(child: Text("Others (${othersRows.length} app${othersRows.length > 1 ? 's' : ''} · < 1 min each)",
-                        style: const TextStyle(color: _accentPurple, fontSize: 12, fontWeight: FontWeight.w600))),
+                        style: TextStyle(color: _accentPurple, fontSize: 12, fontWeight: FontWeight.w600))),
                     Icon(othersExpanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
                         color: _accentPurple, size: 20),
                   ]),
                 ),
               ),
               if (othersExpanded) ...[
-                const SizedBox(height: 6),
+                SizedBox(height: 6),
                 Container(
-                  constraints: const BoxConstraints(maxHeight: 260),
+                  constraints: BoxConstraints(maxHeight: 260),
                   decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
                   child: ClipRRect(borderRadius: BorderRadius.circular(12),
                       child: ListView.separated(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                         shrinkWrap: true,
                         itemCount: othersRows.length,
                         separatorBuilder: (_, __) => Divider(color: _cardBorder, height: 1),
@@ -1352,17 +1386,17 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
         child: Padding(
           padding: EdgeInsets.only(right: entry.key < chips.length - 1 ? 6.0 : 0),
           child: Container(
-            padding: const EdgeInsets.all(13),
+            padding: EdgeInsets.all(13),
             decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16),
                 border: Border.all(color: _cardBorder),
-                boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: const Offset(0, 3))]),
+                boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: Offset(0, 3))]),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
               Container(width: 36, height: 36,
                   decoration: BoxDecoration(color: entry.value.iconBg, borderRadius: BorderRadius.circular(10)),
                   child: Icon(entry.value.icon, color: entry.value.iconColor, size: 20)),
-              const SizedBox(height: 10),
-              Text(entry.value.label, style: const TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
-              const SizedBox(height: 4),
+              SizedBox(height: 10),
+              Text(entry.value.label, style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
+              SizedBox(height: 4),
               Text(entry.value.statusText, style: TextStyle(color: _chipIconColor(entry.value.level), fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
             ]),
           ),
@@ -1387,17 +1421,17 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
             padding: EdgeInsets.only(right: i < items.length - 1 ? 8.0 : 0),
             child: SizedBox(width: cardWidth,
               child: Container(
-                padding: const EdgeInsets.all(13),
+                padding: EdgeInsets.all(13),
                 decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16),
                     border: Border.all(color: _cardBorder),
-                    boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: const Offset(0, 3))]),
+                    boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: Offset(0, 3))]),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
                   Container(width: 36, height: 36, decoration: BoxDecoration(color: item.bg, borderRadius: BorderRadius.circular(10)),
                       child: Icon(item.icon, color: item.color, size: 20)),
-                  const SizedBox(height: 10),
-                  Text(item.label, style: const TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
-                  const SizedBox(height: 4),
-                  Text(item.value, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  SizedBox(height: 10),
+                  Text(item.label, style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  SizedBox(height: 4),
+                  Text(item.value, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: -0.3), maxLines: 1, overflow: TextOverflow.ellipsis),
                 ]),
               ),
             ),
@@ -1411,7 +1445,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     final isToday = _isToday(_selectedReportDate);
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      padding: EdgeInsets.symmetric(horizontal: 8, vertical: 10),
       decoration: BoxDecoration(
         color: _bgLighter,
         borderRadius: BorderRadius.circular(14),
@@ -1423,10 +1457,10 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
           Container(
             decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(10)),
             child: IconButton(
-              icon: const Icon(Icons.chevron_left_rounded, color: _accentCyan, size: 24),
+              icon: Icon(Icons.chevron_left_rounded, color: _accentCyan, size: 24),
               tooltip: "Previous Day",
               onPressed: () {
-                final newDate = _selectedReportDate.subtract(const Duration(days: 1));
+                final newDate = _selectedReportDate.subtract(Duration(days: 1));
                 setState(() => _selectedReportDate = newDate);
                 if (_viewingEmail != null) _setupDateListener(_viewingEmail!, newDate);
               },
@@ -1438,7 +1472,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 final picked = await showDatePicker(
                   context: context,
                   initialDate: _selectedReportDate,
-                  firstDate: DateTime.now().subtract(const Duration(days: 30)),
+                  firstDate: DateTime.now().subtract(Duration(days: 30)),
                   lastDate: DateTime.now(),
                   builder: (context, child) {
                     return Theme(
@@ -1464,18 +1498,18 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text("REPORT DATE",
+                  Text("REPORT DATE",
                       style: TextStyle(color: _textSecondary, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
-                  const SizedBox(height: 6),
+                  SizedBox(height: 6),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      const Icon(Icons.calendar_today_rounded, color: _accentCyan, size: 14),
-                      const SizedBox(width: 8),
+                      Icon(Icons.calendar_today_rounded, color: _accentCyan, size: 14),
+                      SizedBox(width: 8),
                       Text(_formatDate(_selectedReportDate),
-                          style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.arrow_drop_down_rounded, color: _textSecondary, size: 20),
+                          style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
+                      SizedBox(width: 4),
+                      Icon(Icons.arrow_drop_down_rounded, color: _textSecondary, size: 20),
                     ],
                   ),
                 ],
@@ -1492,7 +1526,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                   color: isToday ? _textSecondary.withOpacity(0.3) : _accentCyan, size: 24),
               tooltip: "Next Day",
               onPressed: isToday ? null : () {
-                final newDate = _selectedReportDate.add(const Duration(days: 1));
+                final newDate = _selectedReportDate.add(Duration(days: 1));
                 setState(() => _selectedReportDate = newDate);
                 if (_viewingEmail != null) _setupDateListener(_viewingEmail!, newDate);
               },
@@ -1513,20 +1547,20 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       decoration: BoxDecoration(color: _cardBg, borderRadius: BorderRadius.circular(16), border: Border.all(color: _cardBorder)),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Padding(
-          padding: const EdgeInsets.all(16),
+          padding: EdgeInsets.all(16),
           child: Row(children: [
             Container(width: 40, height: 40,
                 decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(10)),
                 child: Icon(icon, color: _accentCyan, size: 20)),
-            const SizedBox(width: 12),
+            SizedBox(width: 12),
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(title, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 2),
-              Text(subtitle, style: const TextStyle(color: _textSecondary, fontSize: 11)),
+              Text(title, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+              SizedBox(height: 2),
+              Text(subtitle, style: TextStyle(color: _textSecondary, fontSize: 11)),
             ])),
           ]),
         ),
-        Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16), child: child),
+        Padding(padding: EdgeInsets.fromLTRB(16, 0, 16, 16), child: child),
       ]),
     );
   }
@@ -1537,43 +1571,43 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       width: 40, height: 40,
       decoration: BoxDecoration(color: _accentPurple.withOpacity(0.18), shape: BoxShape.circle),
       alignment: Alignment.center,
-      child: Text(initial, style: const TextStyle(color: _accentPurple, fontSize: 16, fontWeight: FontWeight.w700)),
+      child: Text(initial, style: TextStyle(color: _accentPurple, fontSize: 16, fontWeight: FontWeight.w700)),
     );
   }
 
   Widget _buildAcceptedSharesList(List<SharerInfo> list, String emptyTitle, String emptySubtitle, {bool isViewing = false}) {
     if (list.isEmpty) {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
+        padding: EdgeInsets.symmetric(vertical: 16),
         child: Center(child: Column(children: [
           Container(width: 56, height: 56,
               decoration: BoxDecoration(color: _accentCyan.withOpacity(0.1), shape: BoxShape.circle),
-              child: const Icon(Icons.mail_outline_rounded, color: _accentCyan, size: 28)),
-          const SizedBox(height: 12),
-          Text(emptyTitle, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(emptySubtitle, textAlign: TextAlign.center, style: const TextStyle(color: _textSecondary, fontSize: 12, height: 1.5))),
+              child: Icon(Icons.mail_outline_rounded, color: _accentCyan, size: 28)),
+          SizedBox(height: 12),
+          Text(emptyTitle, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+          SizedBox(height: 6),
+          Padding(padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Text(emptySubtitle, textAlign: TextAlign.center, style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.5))),
         ])),
       );
     }
     return Column(
       children: list.map((s) => Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        margin: EdgeInsets.only(bottom: 8),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
         child: Row(children: [
           _sharerAvatar(s.name),
-          const SizedBox(width: 12),
+          SizedBox(width: 12),
           Expanded(
             child: GestureDetector(
               onTap: isViewing ? () => _startViewingPerson(s.email, s.name) : null,
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(s.name, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 2),
+                Text(s.name, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+                SizedBox(height: 2),
                 Text(
                     isViewing ? s.email : "They can view your summary",
-                    style: const TextStyle(color: _textSecondary, fontSize: 11),
+                    style: TextStyle(color: _textSecondary, fontSize: 11),
                     overflow: TextOverflow.ellipsis
                 ),
               ]),
@@ -1582,15 +1616,15 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
           GestureDetector(
             onTap: () => isViewing ? _stopViewingShare(s.email) : _stopSharingWith(s.email),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              padding: EdgeInsets.symmetric(horizontal: 8),
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
                   color: Colors.red.withOpacity(0.15),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: Colors.red.withOpacity(0.3)),
                 ),
-                child: const Text(
+                child: Text(
                   "Stop",
                   style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600),
                 ),
@@ -1607,7 +1641,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     final pendingOutgoing = _outgoingRequests.where((r) => r.status == ShareStatus.pending).toList();
 
     if (pendingIncoming.isEmpty && pendingOutgoing.isEmpty) {
-      return const Padding(
+      return Padding(
         padding: EdgeInsets.symmetric(vertical: 12),
         child: Text("No pending requests", style: TextStyle(color: _textSecondary, fontSize: 12)),
       );
@@ -1648,16 +1682,16 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
   Widget _buildPendingRequestTile(ShareRequestInfo req, bool isIncoming, String subtitle) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      margin: EdgeInsets.only(bottom: 8),
+      padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
       child: Row(children: [
         _sharerAvatar(req.name),
-        const SizedBox(width: 12),
+        SizedBox(width: 12),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(req.name, style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
-          const SizedBox(height: 2),
-          Text(subtitle, style: const TextStyle(color: _accentCyan, fontSize: 11), overflow: TextOverflow.ellipsis),
+          Text(req.name, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+          SizedBox(height: 2),
+          Text(subtitle, style: TextStyle(color: _accentCyan, fontSize: 11), overflow: TextOverflow.ellipsis),
         ])),
 
         if (isIncoming)
@@ -1669,11 +1703,11 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 action: req.action,
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
+                padding: EdgeInsets.symmetric(horizontal: 6),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                   decoration: BoxDecoration(color: Colors.red.withOpacity(0.15), borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.red.withOpacity(0.3))),
-                  child: const Text("Decline", style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600)),
+                  child: Text("Decline", style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600)),
                 ),
               ),
             ),
@@ -1684,24 +1718,24 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 action: req.action,
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
+                padding: EdgeInsets.symmetric(horizontal: 6),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                   decoration: BoxDecoration(color: _accentCyan.withOpacity(0.15), borderRadius: BorderRadius.circular(8), border: Border.all(color: _accentCyan.withOpacity(0.3))),
-                  child: const Text("Accept", style: TextStyle(color: _accentCyan, fontSize: 11, fontWeight: FontWeight.w600)),
+                  child: Text("Accept", style: TextStyle(color: _accentCyan, fontSize: 11, fontWeight: FontWeight.w600)),
                 ),
               ),
             ),
           ])
         else
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
               color: Colors.orange.withOpacity(0.15),
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: Colors.orange.withOpacity(0.3)),
             ),
-            child: const Text(
+            child: Text(
               "Pending",
               style: TextStyle(color: Colors.orange, fontSize: 11, fontWeight: FontWeight.w600),
             ),
@@ -1715,20 +1749,20 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       Row(children: [
         IconButton(
           onPressed: _stopViewingPerson,
-          icon: const Icon(Icons.arrow_back_rounded, color: _accentCyan),
+          icon: Icon(Icons.arrow_back_rounded, color: _accentCyan),
           tooltip: "Back to list",
         ),
         Expanded(
-          child: Text(_receivedPersonName, style: const TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
+          child: Text(_receivedPersonName, style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
         ),
       ]),
-      const SizedBox(height: 8),
+      SizedBox(height: 8),
       if (_viewingError.isNotEmpty)
-        Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_viewingError, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+        Padding(padding: EdgeInsets.only(bottom: 10), child: Text(_viewingError, style: TextStyle(color: Colors.redAccent, fontSize: 12))),
       _buildDateSelector(),
-      const SizedBox(height: 16),
+      SizedBox(height: 16),
       if (_receivedRows.isEmpty && _receivedRawReport.isEmpty)
-        const Center(child: Padding(padding: EdgeInsets.symmetric(vertical: 16),
+        Center(child: Padding(padding: EdgeInsets.symmetric(vertical: 16),
             child: Column(children: [
               CircularProgressIndicator(color: _accentCyan, strokeWidth: 2),
               SizedBox(height: 12),
@@ -1736,27 +1770,27 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
             ])))
       else ...[
         Text("$_receivedPersonName's Overview",
-            style: const TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 10),
+            style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
+        SizedBox(height: 10),
         _buildReceivedStatsRow(),
-        const SizedBox(height: 16),
+        SizedBox(height: 16),
         if (_isShowingStaleToday())
           Padding(
-            padding: const EdgeInsets.only(bottom: 12),
+            padding: EdgeInsets.only(bottom: 12),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: Colors.orangeAccent.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: Colors.orangeAccent.withOpacity(0.3)),
               ),
               child: Row(children: [
-                const Icon(Icons.info_outline_rounded, color: Colors.orangeAccent, size: 16),
-                const SizedBox(width: 8),
+                Icon(Icons.info_outline_rounded, color: Colors.orangeAccent, size: 16),
+                SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     "No new data since ${_reportDateLabel()} — showing their last report",
-                    style: const TextStyle(color: Colors.orangeAccent, fontSize: 12, height: 1.4),
+                    style: TextStyle(color: Colors.orangeAccent, fontSize: 12, height: 1.4),
                   ),
                 ),
               ]),
@@ -1770,9 +1804,9 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
           othersExpanded: _receivedOthersExpanded,
           onToggleOthers: () => setState(() => _receivedOthersExpanded = !_receivedOthersExpanded),
         ),
-        const SizedBox(height: 14),
+        SizedBox(height: 14),
         _buildStatusChips(screenTimeStatus: _receivedScreenTimeStatus, focusTimeStatus: _receivedFocusTimeStatus, sleepImpactStatus: _receivedSleepImpactStatus),
-        const SizedBox(height: 8),
+        SizedBox(height: 8),
       ],
     ]);
   }
@@ -1782,7 +1816,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     return CustomScrollView(
       slivers: [
         SliverPadding(
-          padding: const EdgeInsets.all(16),
+          padding: EdgeInsets.all(16),
           sliver: SliverList(
             delegate: SliverChildListDelegate([
 
@@ -1798,7 +1832,21 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 ),
               ),
 
-              const SizedBox(height: 16),
+              SizedBox(height: 16),
+
+              if (_viewingEmail != null)
+                _sectionCard(
+                  icon: Icons.groups_rounded,
+                  title: "View Report",
+                  subtitle: "Viewing $_receivedPersonName",
+                  child: Padding(
+                    padding: EdgeInsets.only(top: 16),
+                    child: _buildViewingPanel(),
+                  ),
+                ),
+
+              if (_viewingEmail != null)
+                SizedBox(height: 16),
 
               _sectionCard(
                 icon: Icons.share_rounded,
@@ -1812,7 +1860,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 ),
               ),
 
-              const SizedBox(height: 16),
+              SizedBox(height: 16),
 
               if (_incomingRequests.isNotEmpty)
                 _sectionCard(
@@ -1823,21 +1871,21 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 ),
 
               if (_incomingRequests.isNotEmpty)
-                const SizedBox(height: 16),
+                SizedBox(height: 16),
 
               _sectionCard(
                 icon: Icons.person_add_rounded,
                 title: "Add people",
                 subtitle: "Share your summary or request theirs",
                 child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  const SizedBox(height: 12),
+                  SizedBox(height: 12),
                   TextField(
                     controller: _emailsInput,
                     keyboardType: TextInputType.emailAddress,
-                    style: const TextStyle(color: _textPrimary),
+                    style: TextStyle(color: _textPrimary),
                     decoration: _dec("Email address", Icons.email_outlined),
                   ),
-                  const SizedBox(height: 12),
+                  SizedBox(height: 12),
                   Row(children: [
                     Checkbox(
                       value: _shareMyReport,
@@ -1849,7 +1897,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                     Expanded(
                       child: GestureDetector(
                         onTap: () => setState(() => _shareMyReport = !_shareMyReport),
-                        child: const Text("Share my summary",
+                        child: Text("Share my summary",
                             style: TextStyle(color: _textPrimary, fontSize: 13)),
                       ),
                     ),
@@ -1865,24 +1913,24 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                     Expanded(
                       child: GestureDetector(
                         onTap: () => setState(() => _requestTheirReport = !_requestTheirReport),
-                        child: const Text("Request their summary",
+                        child: Text("Request their summary",
                             style: TextStyle(color: _textPrimary, fontSize: 13)),
                       ),
                     ),
                   ]),
-                  const SizedBox(height: 12),
+                  SizedBox(height: 12),
                   if (_addError.isNotEmpty)
-                    Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_addError, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+                    Padding(padding: EdgeInsets.only(bottom: 10), child: Text(_addError, style: TextStyle(color: Colors.redAccent, fontSize: 12))),
                   if (_addSuccess.isNotEmpty)
-                    Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(_addSuccess, style: const TextStyle(color: _accentCyan, fontSize: 12))),
+                    Padding(padding: EdgeInsets.only(bottom: 10), child: Text(_addSuccess, style: TextStyle(color: _accentCyan, fontSize: 12))),
                   SizedBox(
                     height: 46,
                     child: ElevatedButton.icon(
                       onPressed: _addLoading || (!_shareMyReport && !_requestTheirReport) ? null : _addShareTarget,
                       icon: _addLoading
-                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                          : const Icon(Icons.send_rounded, size: 18),
-                      label: const Text("Send Request", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                          ? SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                          : Icon(Icons.send_rounded, size: 18),
+                      label: Text("Send Request", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: _accentCyan,
                         foregroundColor: _bgDarkest,
@@ -1895,20 +1943,9 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                 ]),
               ),
 
-              const SizedBox(height: 20),
+              SizedBox(height: 20),
 
-              if (_viewingEmail != null)
-                _sectionCard(
-                  icon: Icons.groups_rounded,
-                  title: "View Report",
-                  subtitle: "Viewing $_receivedPersonName",
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 16),
-                    child: _buildViewingPanel(),
-                  ),
-                ),
-
-              const SizedBox(height: 20),
+              SizedBox(height: 20),
             ]),
           ),
         ),

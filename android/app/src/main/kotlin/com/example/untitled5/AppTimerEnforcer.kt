@@ -210,6 +210,16 @@ class AppTimerEnforcementService : AccessibilityService() {
         try {
             AppTimerEnforcer.refreshCache(this)
 
+            // Recompute live usage from the same engine as the dashboard right before
+            // deciding — the periodic 250ms loop may not have ticked yet for this app
+            // (e.g. right after the user reopens it), and a stale cached value could
+            // either block an app that's actually back within its limit (reset at
+            // midnight / timer just removed) or let one through that just went over.
+            if (AppTimerEnforcer.getTimerForApp(pkg) != null) {
+                val liveMins = UsageTrackerService.getTodayUsageMinutesForPackage(this, pkg)
+                AppTimerEnforcer.updateUsage(pkg, liveMins)
+            }
+
             if (AppTimerEnforcer.isOverLimit(pkg)) {
                 Log.w(TAG, "⛔ BLOCKING: $pkg (timer limit exceeded)")
                 activityManager.killBackgroundProcesses(pkg)
