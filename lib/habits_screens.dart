@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -7,7 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'ai_service.dart';
 import 'theme_manager.dart';
 
-const _channel = MethodChannel('com.example.untitled5/wellbeing');
+const _channel = SafeChannel('com.example.untitled5/wellbeing');
 
 mixin _Look<T extends StatefulWidget> on State<T> {
   bool get dark => Theme.of(context).brightness == Brightness.dark;

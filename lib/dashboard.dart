@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -93,7 +94,7 @@ class _DashboardState extends State<Dashboard> {
   Color get _cardBorder => _isDark ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
 
   static final MethodChannel _channel =
-  MethodChannel('com.example.untitled5/usage');
+  SafeChannel('com.example.untitled5/usage');
 
   bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
 
@@ -2225,8 +2226,8 @@ class _DashboardState extends State<Dashboard> {
   /// One-tap way to switch the accessibility service off (and back on) so payment
   /// apps stop blocking payments. Android only lets the app turn it off itself.
   Future<void> _togglePaymentMode() async {
-    const usage = MethodChannel('com.example.untitled5/usage');
-    const perms = MethodChannel('com.example.untitled5/permissions');
+    const usage = SafeChannel('com.example.untitled5/usage');
+    const perms = SafeChannel('com.example.untitled5/permissions');
     bool on = false;
     try {
       on = await usage.invokeMethod<bool>('isAccessibilityServiceEnabled') ?? false;
@@ -2564,7 +2565,7 @@ class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
   }
 
   Future<List<Map<String, dynamic>>> _fetchAppSessions() async {
-    channel = MethodChannel('com.example.untitled5/usage');
+    channel = SafeChannel('com.example.untitled5/usage');
     try {
       final dateKey = "${widget.selectedDay.year.toString().padLeft(4, '0')}-"
           "${widget.selectedDay.month.toString().padLeft(2, '0')}-"

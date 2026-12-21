@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -42,7 +43,7 @@ class _FocusTabState extends State<FocusTab> {
   int _sessions = 0;
 
   // ── Distraction tracking for the running focus session ─────────────────────
-  static const _usageChannel = MethodChannel('com.example.untitled5/focusUsage');
+  static const _usageChannel = SafeChannel('com.example.untitled5/focusUsage');
   DateTime? _wallStart; // when this focus session began (wall clock)
   DateTime? _pauseStart;
   final List<List<DateTime>> _pauses = [];

@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
@@ -33,9 +34,9 @@ enum _PermStatus { checking, granted, notGranted }
 
 class _PermissionOnboardingScreenState extends State<PermissionOnboardingScreen>
     with WidgetsBindingObserver {
-  static const _usageChannel = MethodChannel('com.example.untitled5/usage');
-  static const _contentChannel = MethodChannel('com.example.untitled5/contentAnalysis');
-  static const _insightsChannel = MethodChannel('com.example.untitled5/notificationInsights');
+  static const _usageChannel = SafeChannel('com.example.untitled5/usage');
+  static const _contentChannel = SafeChannel('com.example.untitled5/contentAnalysis');
+  static const _insightsChannel = SafeChannel('com.example.untitled5/notificationInsights');
 
   bool get _isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 

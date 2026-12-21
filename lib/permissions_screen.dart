@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -29,10 +30,10 @@ class _Perm {
 }
 
 class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindingObserver {
-  static const _usage = MethodChannel('com.example.untitled5/usage');
-  static const _content = MethodChannel('com.example.untitled5/contentAnalysis');
-  static const _insights = MethodChannel('com.example.untitled5/notificationInsights');
-  static const _perms = MethodChannel('com.example.untitled5/permissions');
+  static const _usage = SafeChannel('com.example.untitled5/usage');
+  static const _content = SafeChannel('com.example.untitled5/contentAnalysis');
+  static const _insights = SafeChannel('com.example.untitled5/notificationInsights');
+  static const _perms = SafeChannel('com.example.untitled5/permissions');
 
   bool _loading = true;
   List<_Perm> _items = [];

@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -32,7 +33,7 @@ Color get cardBorder => ThemeNotifier().isDarkTheme.value
 
 Color _purple = Color(0xFF6C5CE7);
 
-final MethodChannel _channel = MethodChannel('com.example.untitled5/usage');
+final MethodChannel _channel = SafeChannel('com.example.untitled5/usage');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MODEL

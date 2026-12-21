@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -20,7 +21,7 @@ if (dart.library.html) 'stub_workmanager.dart';
 /// Lifecycle channel — Android only
 ////////////////////////////////////////////////////////////
 
-const _lifecycleChannel = MethodChannel('com.example.untitled5/lifecycle');
+const _lifecycleChannel = SafeChannel('com.example.untitled5/lifecycle');
 
 Future<void> notifyUserLoggedIn() async {
 if (defaultTargetPlatform != TargetPlatform.android) return;

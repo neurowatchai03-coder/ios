@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -34,7 +35,7 @@ class NotificationInsightsScreen extends StatefulWidget {
 }
 
 class _NotificationInsightsScreenState extends State<NotificationInsightsScreen> with WidgetsBindingObserver {
-  static const _channel = MethodChannel('com.example.untitled5/notificationInsights');
+  static const _channel = SafeChannel('com.example.untitled5/notificationInsights');
 
   bool _loading = true;
   bool _hasAccess = false;

@@ -1,3 +1,4 @@
+import 'safe_channel.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -19,7 +20,7 @@ double _iconSize = 32;
 double _spacing = 12;
 double _iconBorderRadius = 6;
 
-MethodChannel _channel = MethodChannel('com.example.untitled5/usage');
+MethodChannel _channel = SafeChannel('com.example.untitled5/usage');
 
 class _MidnightApp {
   final String packageName;
