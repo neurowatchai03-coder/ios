@@ -15,6 +15,11 @@ import 'loved_ones_tab.dart';
 import 'content_analysis_tab.dart' hide ProfileScreen;
 import 'app_timers_widgets.dart';
 import 'profile_screen.dart';
+import 'habits_screens.dart';
+import 'focus_screen.dart';
+import 'ai_assistant_screen.dart';
+import 'notification_insights_screen.dart';
+import 'permissions_screen.dart';
 import 'theme_manager.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
@@ -480,6 +485,22 @@ class _DashboardState extends State<Dashboard> {
       }).catchError((_) {}));
     }
     await Future.wait(futures);
+
+    // Firestore's "today" doc is only as fresh as the last background upload
+    // (every 30s), so a plain merge here can overwrite a more current local
+    // total with a stale one. Recompute today live from the device so the
+    // weekly bar never regresses behind the header's number.
+    if (_isAndroid && _permissionGranted) {
+      final todayKey = _dateKey(DateTime.now());
+      try {
+        final raw = await _channel.invokeMethod<String>('getTodayUsage');
+        if (raw != null) {
+          final j = jsonDecode(raw) as Map<String, dynamic>;
+          totals[todayKey] = (j['totalMins'] as num?)?.toInt() ?? totals[todayKey] ?? 0;
+        }
+      } catch (_) {}
+    }
+
     if (mounted) {
       setState(() {
         _weeklyTotals = {..._weeklyTotals, ...totals};
@@ -830,6 +851,7 @@ class _DashboardState extends State<Dashboard> {
     await prefs.remove("userEmail");
     await prefs.remove("userName");
     await prefs.setBool("loggedIn", false);
+    await FirebaseAuth.instance.signOut();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => LoginScreen()),
@@ -2081,6 +2103,8 @@ class _DashboardState extends State<Dashboard> {
           _currentIndex == 0
               ? "${widget.userName}'s Dashboard"
               : _currentIndex == 1
+              ? "Focus"
+              : _currentIndex == 2
               ? "Wellness"
               : "My People",
           style: TextStyle(
@@ -2120,11 +2144,6 @@ class _DashboardState extends State<Dashboard> {
                 ),
             ],
           ),
-          IconButton(
-            icon: Icon(Icons.logout_rounded, color: _textPrimary),
-            tooltip: "Sign out",
-            onPressed: _signOut,
-          )
         ],
       ),
       body: Container(
@@ -2138,14 +2157,18 @@ class _DashboardState extends State<Dashboard> {
         child: SafeArea(
           child: _showNotificationsView
               ? _buildNotificationsView()
-              : (_currentIndex == 0
-              ? _buildMyReportTab()
-              : _currentIndex == 1
-              ? SleepTimersTab()
-              : LovedOnesTab(
-            userEmail: widget.userEmail,
-            userName: widget.userName,
-          )),
+              : IndexedStack(
+            index: _currentIndex,
+            children: [
+              _buildMyReportTab(),
+              FocusScreen(usageContext: _usageContextForAi()),
+              SleepTimersTab(weeklyTotals: _weeklyTotals, usageContext: _usageContextForAi()),
+              LovedOnesTab(
+                userEmail: widget.userEmail,
+                userName: widget.userName,
+              ),
+            ],
+          ),
         ),
       ),
       bottomNavigationBar: Container(
@@ -2158,7 +2181,12 @@ class _DashboardState extends State<Dashboard> {
           unselectedItemColor: _textSecondary,
           elevation: 0,
           currentIndex: _currentIndex,
+          type: BottomNavigationBarType.fixed,
           onTap: (i) {
+            if (i == 4) {
+              _showMoreMenu();
+              return;
+            }
             setState(() {
               _currentIndex = i;
               _showNotificationsView = false;
@@ -2168,11 +2196,147 @@ class _DashboardState extends State<Dashboard> {
             BottomNavigationBarItem(
                 icon: Icon(Icons.bar_chart_rounded), label: "My Report"),
             BottomNavigationBarItem(
+                icon: Icon(Icons.track_changes_rounded), label: "Focus"),
+            BottomNavigationBarItem(
                 icon: Icon(Icons.psychology_rounded), label: "Wellness"),
             BottomNavigationBarItem(
                 icon: Icon(Icons.favorite_outlined), label: "My People"),
+            BottomNavigationBarItem(
+                icon: Icon(Icons.menu_rounded), label: "More"),
           ],
         ),
+      ),
+    );
+  }
+
+  String _usageContextForAi() {
+    final todayKey = _dateKey(DateTime.now());
+    final total = _weeklyTotals[todayKey];
+    final apps = _appRows.take(5).map((a) => "${a.appName} ${a.duration}").join(", ");
+    final parts = <String>[
+      if (total != null) "screen time ${total ~/ 60}h ${total % 60}m",
+      if (_focusMinutes != null) "focus time ${_focusMinutes}m",
+      if (_pickups != null) "$_pickups pickups",
+      if (apps.isNotEmpty) "top apps: $apps",
+    ];
+    return parts.isEmpty ? "not available yet" : parts.join("; ");
+  }
+
+  /// One-tap way to switch the accessibility service off (and back on) so payment
+  /// apps stop blocking payments. Android only lets the app turn it off itself.
+  Future<void> _togglePaymentMode() async {
+    const usage = MethodChannel('com.example.untitled5/usage');
+    const perms = MethodChannel('com.example.untitled5/permissions');
+    bool on = false;
+    try {
+      on = await usage.invokeMethod<bool>('isAccessibilityServiceEnabled') ?? false;
+    } catch (_) {}
+    if (!mounted) return;
+
+    if (!on) {
+      // Already off: the only way back on is Android's accessibility page.
+      await usage.invokeMethod('openAccessibilitySettings');
+      return;
+    }
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _bgLighter,
+        title: Text("Turn on payment mode?", style: TextStyle(color: _textPrimary, fontSize: 17, fontWeight: FontWeight.w600)),
+        content: Text(
+          "This switches off ScreeBit's accessibility service so payment apps stop blocking payments. App timers won't close apps until you turn it back on.",
+          style: TextStyle(color: _textSecondary, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text("Cancel", style: TextStyle(color: _textSecondary))),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text("Turn on", style: TextStyle(color: _accentCyan, fontWeight: FontWeight.w600))),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await perms.invokeMethod('disableAccessibility');
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 10),
+      content: const Text("Payment mode is on. If payments are still blocked, restart your phone."),
+      action: SnackBarAction(
+        label: "Turn blocking back on",
+        onPressed: () => usage.invokeMethod('openAccessibilitySettings'),
+      ),
+    ));
+  }
+
+  void _showMoreMenu() {
+    Widget item(IconData icon, String title, String sub, VoidCallback onTap, {Color? color}) {
+      final c = color ?? _accentCyan;
+      return ListTile(
+        leading: Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(color: c.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+          child: Icon(icon, color: c, size: 20),
+        ),
+        title: Text(title, style: TextStyle(color: color ?? _textPrimary, fontWeight: FontWeight.w500)),
+        subtitle: sub.isEmpty ? null : Text(sub, style: TextStyle(color: _textSecondary, fontSize: 12)),
+        onTap: onTap,
+      );
+    }
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: _bgLighter,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.85),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 8),
+          Container(width: 40, height: 4, decoration: BoxDecoration(color: _cardBorder, borderRadius: BorderRadius.circular(2))),
+          const SizedBox(height: 8),
+          item(Icons.auto_awesome_rounded, "AI assistant", "Ask about your habits", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(
+              builder: (_) => AiAssistantScreen(userName: widget.userName, usageContext: _usageContextForAi()),
+            ));
+          }),
+          item(Icons.notifications_active_rounded, "Notification insights", "See what distracts you", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const NotificationInsightsScreen()));
+          }),
+          item(Icons.self_improvement_rounded, "Break reminders", "Breaks and limit warnings", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const BreakReminderScreen()));
+          }),
+          item(Icons.bedtime_rounded, "Sleep analysis", "Late-night use and bedtime habits", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const SleepAnalysisScreen()));
+          }),
+          item(Icons.emoji_events_rounded, "Detox challenges", "Goals and badges", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const DetoxScreen()));
+          }),
+          item(Icons.payments_rounded, "Payment mode", "Pause app blocking so payments work", () {
+            Navigator.pop(ctx);
+            _togglePaymentMode();
+          }),
+          item(Icons.shield_rounded, "Permissions", "Turn permissions on or off", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const PermissionsScreen()));
+          }),
+          item(Icons.person_rounded, "Profile settings", "Account, theme, help and privacy", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(
+              builder: (_) => ProfileScreen(userEmail: widget.userEmail, userName: widget.userName),
+            )).then((_) => _loadProfileImage());
+          }),
+          item(Icons.logout_rounded, "Sign out", "", () {
+            Navigator.pop(ctx);
+            _signOut();
+          }, color: Colors.redAccent),
+          const SizedBox(height: 8),
+        ])),
       ),
     );
   }

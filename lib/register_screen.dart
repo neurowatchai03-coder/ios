@@ -6,7 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'login_screen.dart';
 import 'otp_screen.dart';
-import 'services/email_service.dart';
+import 'services/auth_api.dart';
 import 'main.dart' show notifyUserLoggedIn;
 import 'theme_manager.dart';
 
@@ -197,39 +197,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
     setState(() { _loading = true; });
 
     try {
-      // Check if email already registered and verified
-      final existing = await FirebaseFirestore.instance
-          .collection("users")
-          .doc(email)
-          .get();
+      final res = await AuthApi.start('register', email, name: name, password: password);
 
-      if (existing.exists && (existing.data()?["verified"] == true)) {
-        setState(() {
-          _error   = "An account with this email already exists";
-          _loading = false;
-        });
+      if (!res.ok && res.code == 'needs_migration') {
+        if (!mounted) return;
+        setState(() { _loading = false; _error = res.error ?? ""; });
         return;
       }
-
-      // Generate 6-digit OTP
-      final otp = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000)).toString();
-
-      // Save user record (overwrite unverified records)
-      await FirebaseFirestore.instance.collection("users").doc(email).set({
-        "name":         name,
-        "email":        email,
-        "password":     password,
-        "verified":     false,
-        "otp":          otp,
-        "otpCreatedAt": DateTime.now().toIso8601String(),
-        "registeredAt": DateTime.now().toIso8601String(),
-      });
-
-      // Attempt to send OTP email
-      final sent = await EmailService.sendOtpEmail(
-        email: email,
-        otp:   otp,
-      );
+      if (!res.ok && res.retryAfter == null) {
+        setState(() { _loading = false; _error = res.error ?? "Registration failed."; });
+        return;
+      }
+      final sent = res.ok;
 
       setState(() { _loading = false; });
 
@@ -244,7 +223,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
       // Navigate to OTP screen for verification
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(
-          builder: (_) => OtpScreen(email: email, name: name),
+          builder: (_) => OtpScreen(email: email, name: name, password: password),
         ),
       );
     } catch (e) {

@@ -2,14 +2,17 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'services/auth_api.dart';
+import 'migrate_account_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'register_screen.dart';
 import 'forgot_password_screen.dart';
-import 'dashboard.dart';
 import 'main.dart' show notifyUserLoggedIn;
 import 'theme_manager.dart';
+import 'permission_onboarding_screen.dart';
 
 ////////////////////////////////////////////////////////////
 /// LOGIN SCREEN
@@ -166,22 +169,46 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection("users")
-          .doc(email)
-          .get();
-
-      if (!doc.exists) {
+      UserCredential cred;
+      try {
+        cred = await FirebaseAuth.instance
+            .signInWithEmailAndPassword(email: email, password: password);
+      } on FirebaseAuthException catch (e) {
+        // Legacy account that exists only in Firestore? Send it to migration.
+        if (e.code == 'user-not-found' || e.code == 'invalid-credential' || e.code == 'wrong-password') {
+          final st = await AuthApi.status(email);
+          if (st.ok && st.data['needsMigration'] == true) {
+            if (!mounted) return;
+            setState(() { _loading = false; });
+            Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => MigrateAccountScreen(email: email)));
+            return;
+          }
+          setState(() {
+            if (st.ok && st.data['profileExists'] != true && st.data['authExists'] != true) {
+              _emailError = "No account found for this email";
+            } else {
+              _passwordError = "Invalid email or password";
+            }
+            _loading = false;
+          });
+          return;
+        }
         setState(() {
-          _emailError = "No account found for this email";
+          if (e.code == 'too-many-requests') {
+            _passwordError = "Too many attempts. Try again later or reset your password.";
+          } else if (e.code == 'network-request-failed') {
+            _emailError = "Login failed. Check your connection.";
+          } else {
+            _passwordError = "Login failed (${e.code})";
+          }
           _loading = false;
         });
         return;
       }
 
-      final data = doc.data()!;
-
-      if ((data["verified"] as bool? ?? false) == false) {
+      if (cred.user?.emailVerified != true) {
+        await FirebaseAuth.instance.signOut();
         setState(() {
           _emailError = "Email not verified. Please check your inbox.";
           _loading = false;
@@ -189,15 +216,8 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
-      if ((data["password"] as String? ?? "") != password) {
-        setState(() {
-          _passwordError = "Invalid password";
-          _loading = false;
-        });
-        return;
-      }
-
-      final name = data["name"] as String? ?? email;
+      final doc = await FirebaseFirestore.instance.collection("users").doc(email).get();
+      final name = (doc.data()?["name"] as String?) ?? cred.user?.displayName ?? email;
 
       // Save remembered email if selected
       await _saveRememberedEmail(email);
@@ -233,7 +253,7 @@ class _LoginScreenState extends State<LoginScreen> {
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(
-          builder: (_) => Dashboard(userEmail: email, userName: name),
+          builder: (_) => PermissionOnboardingScreen(userEmail: email, userName: name),
         ),
       );
     } catch (e) {

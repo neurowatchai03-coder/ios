@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'login_screen.dart';
@@ -247,13 +248,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void _showPersonalInfoDialog() {
     final nameController = TextEditingController(text: _userName);
     final emailController = TextEditingController(text: _userEmail);
+    String sheetError = "";
+    bool sheetBusy = false;
 
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
+      builder: (ctx) => StatefulBuilder(builder: (context, setSheet) => Container(
         decoration: BoxDecoration(
           color: _bgLighter,
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -329,6 +332,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     hintStyle: TextStyle(color: _textSecondary, fontSize: 12),
                   ),
                 ),
+                if (sheetError.isNotEmpty)
+                  Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(sheetError,
+                          style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                    ),
+                  ),
                 SizedBox(height: 24),
                 Row(
                   children: [
@@ -354,7 +366,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     SizedBox(width: 12),
                     Expanded(
                       child: ElevatedButton(
-                        onPressed: () => _updatePersonalInfo(nameController.text.trim(), ctx),
+                        onPressed: sheetBusy ? null : () async {
+                          setSheet(() { sheetBusy = true; sheetError = ""; });
+                          final err = await _updatePersonalInfo(nameController.text.trim(), ctx);
+                          if (err != null && ctx.mounted) {
+                            setSheet(() { sheetBusy = false; sheetError = err; });
+                          }
+                        },
                         style: ElevatedButton.styleFrom(
                           backgroundColor: _accentCyan,
                           padding: EdgeInsets.symmetric(vertical: 14),
@@ -377,24 +395,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ),
         ),
-      ),
-    );
+      )),
+    ).whenComplete(() {
+      ScaffoldMessenger.of(this.context).clearSnackBars();
+    });
   }
 
   // ✅ FIXED: Update personal info using Firestore (email-based)
-  Future<void> _updatePersonalInfo(String newName, BuildContext ctx) async {
-    if (newName.isEmpty) {
-      _showErrorSnack("Name cannot be empty");
-      return;
-    }
+  /// Returns an error message to show inside the sheet, or null on success.
+  Future<String?> _updatePersonalInfo(String newName, BuildContext ctx) async {
+    if (newName.isEmpty) return "Name cannot be empty";
 
     setState(() => _isLoading = true);
 
     try {
-      if (_userEmail.isEmpty) {
-        _showErrorSnack("User email not found");
-        return;
-      }
+      if (_userEmail.isEmpty) return "User email not found";
 
       // Update Firestore using email as doc ID
       await FirebaseFirestore.instance
@@ -409,8 +424,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
         Navigator.pop(ctx);
         _showSuccessSnack("Personal information updated");
       }
+      return null;
     } catch (e) {
-      _showErrorSnack("Error: $e");
+      return "Error: $e";
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -418,27 +434,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   // Change password with current password displayed visibly
   Future<void> _showChangePasswordDialog() async {
-    String currentPassword = "";
-
-    try {
-      if (_userEmail.isNotEmpty) {
-        final doc = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(_userEmail)
-            .get();
-
-        if (doc.exists) {
-          currentPassword = doc.data()?['password'] as String? ?? "";
-        }
-      }
-    } catch (e) {
-      debugPrint('Error loading current password: $e');
-    }
-
-    final currentPasswordController =
-    TextEditingController(text: currentPassword);
+    final currentPasswordController = TextEditingController();
     final newPasswordController = TextEditingController();
     final confirmPasswordController = TextEditingController();
+    String sheetError = "";
+    bool sheetBusy = false;
 
     showModalBottomSheet(
       context: context,
@@ -480,8 +480,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   SizedBox(height: 20),
                   TextField(
                     controller: currentPasswordController,
-                    readOnly: true,
-                    obscureText: false,
+                    obscureText: true,
+                    keyboardType: TextInputType.visiblePassword,
                     style: TextStyle(color: _textPrimary),
                     decoration: InputDecoration(
                       labelText: "Current Password",
@@ -514,6 +514,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     label: "Confirm Password",
                     onStateChange: () => setDialogState(() {}),
                   ),
+                  if (sheetError.isNotEmpty)
+                    Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(sheetError,
+                            style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                      ),
+                    ),
                   SizedBox(height: 24),
                   Row(
                     children: [
@@ -539,12 +548,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       SizedBox(width: 12),
                       Expanded(
                         child: ElevatedButton(
-                          onPressed: () => _updatePassword(
-                            currentPasswordController.text,
-                            newPasswordController.text,
-                            confirmPasswordController.text,
-                            ctx,
-                          ),
+                          onPressed: sheetBusy ? null : () async {
+                            setDialogState(() { sheetBusy = true; sheetError = ""; });
+                            final err = await _updatePassword(
+                              currentPasswordController.text,
+                              newPasswordController.text,
+                              confirmPasswordController.text,
+                              ctx,
+                            );
+                            if (err != null && ctx.mounted) {
+                              setDialogState(() { sheetBusy = false; sheetError = err; });
+                            }
+                          },
                           style: ElevatedButton.styleFrom(
                             backgroundColor: _accentCyan,
                             padding: EdgeInsets.symmetric(vertical: 14),
@@ -569,7 +584,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
         ),
       ),
-    );
+    ).whenComplete(() {
+      ScaffoldMessenger.of(this.context).clearSnackBars();
+    });
   }
 
   Widget _buildPasswordField({
@@ -615,7 +632,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   // ✅ FIXED: Update password using Firestore (email-based, no Firebase Auth)
-  Future<void> _updatePassword(
+  /// Returns an error message to show inside the sheet, or null on success.
+  Future<String?> _updatePassword(
       String currentPassword,
       String newPassword,
       String confirmPassword,
@@ -623,66 +641,51 @@ class _ProfileScreenState extends State<ProfileScreen> {
       ) async {
     // Validation
     if (currentPassword.isEmpty || newPassword.isEmpty || confirmPassword.isEmpty) {
-      _showErrorSnack("All fields are required");
-      return;
+      return "All fields are required";
     }
 
     if (newPassword != confirmPassword) {
-      _showErrorSnack("Passwords do not match");
-      return;
+      return "Passwords do not match";
     }
 
     if (newPassword.length < 8) {
-      _showErrorSnack("Password must be at least 8 characters");
-      return;
+      return "Password must be at least 8 characters";
     }
 
     if (newPassword == currentPassword) {
-      _showErrorSnack("New password must be different from current password");
-      return;
+      return "New password must be different from current password";
     }
 
     setState(() => _isLoading = true);
 
     try {
       if (_userEmail.isEmpty) {
-        _showErrorSnack("User email not found");
-        return;
+        return "User email not found";
       }
 
-      // Fetch current user data from Firestore
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_userEmail)
-          .get();
-
-      if (!doc.exists) {
-        _showErrorSnack("User not found");
-        return;
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null || user.email == null) {
+        return "Please log in again";
       }
-
-      final userData = doc.data()!;
-      final storedPassword = userData['password'] as String? ?? "";
-
-      // Verify current password
-      if (storedPassword != currentPassword) {
-        _showErrorSnack("Current password is incorrect");
-        setState(() => _isLoading = false);
-        return;
+      try {
+        await user.reauthenticateWithCredential(
+            EmailAuthProvider.credential(email: user.email!, password: currentPassword));
+        await user.updatePassword(newPassword);
+      } on FirebaseAuthException catch (e) {
+        if (e.code == 'wrong-password' || e.code == 'invalid-credential') {
+          return "Current password is incorrect";
+        }
+        if (e.code == 'too-many-requests') return "Too many attempts. Try later.";
+        return "Could not change password (${e.code})";
       }
-
-      // Update password in Firestore
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_userEmail)
-          .update({'password': newPassword});
 
       if (mounted) {
         Navigator.pop(ctx);
         _showSuccessSnack("Password changed successfully");
       }
+      return null;
     } catch (e) {
-      _showErrorSnack("Error: $e");
+      return "Error: $e";
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -810,26 +813,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 return;
                               }
 
-                              // Verify password from Firestore
-                              final doc = await FirebaseFirestore.instance
-                                  .collection('users')
-                                  .doc(_userEmail)
-                                  .get();
-
-                              if (!doc.exists) {
-                                _showErrorSnack("User not found");
+                              final u = FirebaseAuth.instance.currentUser;
+                              if (u == null || u.email == null) {
+                                _showErrorSnack("Please log in again");
                                 setDialogState(() => isVerifying = false);
                                 return;
                               }
-
-                              final storedPassword = doc.data()?['password'] as String? ?? "";
-
-                              if (storedPassword == passwordController.text) {
-                                // ✅ Password correct
+                              try {
+                                await u.reauthenticateWithCredential(EmailAuthProvider.credential(
+                                    email: u.email!, password: passwordController.text));
                                 if (mounted) Navigator.pop(ctx, true);
                                 _showSuccessSnack("Password verified");
-                              } else {
-                                // ❌ Password incorrect
+                              } on FirebaseAuthException {
                                 _showErrorSnack("Incorrect password");
                                 setDialogState(() => isVerifying = false);
                               }
@@ -1429,6 +1424,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
         debugPrint('ℹ️ Firebase image doesn\'t exist or already deleted: $e');
       }
 
+      // Remove the Firebase Authentication account (just re-authenticated)
+      try { await FirebaseAuth.instance.currentUser?.delete(); } catch (e) {
+        debugPrint('Auth delete failed: $e');
+        await FirebaseAuth.instance.signOut();
+      }
+
       // Clear local storage
       final prefs = await SharedPreferences.getInstance();
       await prefs.clear();
@@ -1448,6 +1449,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   void _showErrorSnack(String message) {
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
@@ -1458,6 +1460,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   void _showSuccessSnack(String message) {
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),

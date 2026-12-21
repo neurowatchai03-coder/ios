@@ -27,6 +27,10 @@ class MainActivity : FlutterActivity() {
         const val TAG = "MainActivity"
         const val LIFECYCLE_CHANNEL = "com.example.untitled5/lifecycle"
         const val CONTENT_ANALYSIS_CHANNEL = "com.example.untitled5/contentAnalysis"
+        const val WELLBEING_CHANNEL = "com.example.untitled5/wellbeing"
+        const val FOCUS_USAGE_CHANNEL = "com.example.untitled5/focusUsage"
+        const val PERMISSIONS_CHANNEL = "com.example.untitled5/permissions"
+        const val NOTIFICATION_INSIGHTS_CHANNEL = "com.example.untitled5/notificationInsights"
         const val NOTIFICATIONS_CHANNEL = "com.example.untitled5/notifications"
         const val LIVE_ALERTS_CHANNEL = "com.example.untitled5/liveAlerts"
         private const val PERMISSION_REQUEST_CODE = 123
@@ -122,6 +126,158 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         result.error("FILE_WRITE_FAILED", e.message, null)
                     }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WELLBEING_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getSettings" -> result.success(
+                    org.json.JSONObject()
+                        .put("breakOn", WellbeingCoach.breakEnabled(this))
+                        .put("breakMins", WellbeingCoach.breakMinutes(this))
+                        .put("limitWarn", WellbeingCoach.limitWarnings(this)).toString()
+                )
+                "setSettings" -> {
+                    WellbeingCoach.configure(
+                        this, call.argument<Boolean>("breakOn"),
+                        call.argument<Int>("breakMins"), call.argument<Boolean>("limitWarn")
+                    )
+                    result.success(true)
+                }
+                "getStats" -> result.success(WellbeingCoach.stats(this, call.argument<Int>("days") ?: 7))
+                "getSleepNights" -> Thread {
+                    val r = try { WellbeingCoach.sleepNights(this, call.argument<Int>("nights") ?: 7) } catch (e: Exception) { "[]" }
+                    runOnUiThread { result.success(r) }
+                }.start()
+                "getWindowUsage" -> {
+                    val s = call.argument<Number>("start")?.toLong() ?: 0L
+                    val e = call.argument<Number>("end")?.toLong() ?: System.currentTimeMillis()
+                    Thread {
+                        val r = try { WellbeingCoach.windowUsage(this, s, e) } catch (ex: Exception) { "{}" }
+                        runOnUiThread { result.success(r) }
+                    }.start()
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Which apps were used during a focus session, from the same engine as the dashboard.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            FOCUS_USAGE_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getSegments" -> {
+                    val start = call.argument<Number>("start")?.toLong() ?: 0L
+                    val end = call.argument<Number>("end")?.toLong() ?: System.currentTimeMillis()
+                    Thread {
+                        val json = try {
+                            val pm = packageManager
+                            val arr = org.json.JSONArray()
+                            UsageTrackerService.computeUsage(this@MainActivity, start, minOf(end, System.currentTimeMillis()))
+                                .merged(3_000L)
+                                .filter { it.pkg != packageName && it.end - it.start >= 3_000L }
+                                .sortedBy { it.start }
+                                .forEach { seg ->
+                                    val name = try {
+                                        pm.getApplicationLabel(pm.getApplicationInfo(seg.pkg, 0)).toString()
+                                    } catch (e: Exception) { seg.pkg }
+                                    arr.put(
+                                        org.json.JSONObject()
+                                            .put("pkg", seg.pkg).put("name", name)
+                                            .put("start", seg.start).put("end", seg.end)
+                                    )
+                                }
+                            arr.toString()
+                        } catch (e: Exception) {
+                            Log.e(TAG, "getSegments failed: ${e.message}")
+                            "[]"
+                        }
+                        runOnUiThread { result.success(json) }
+                    }.start()
+                }
+                "startCallWatch" -> {
+                    CallWatch.start(this@MainActivity)
+                    result.success(true)
+                }
+                "getCalls" -> result.success(CallWatch.snapshot())
+                "stopCallWatch" -> result.success(CallWatch.stop())
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            PERMISSIONS_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "disableAccessibility" -> {
+                    val svc = AppTimerEnforcementService.instance
+                    if (svc != null) {
+                        try { svc.disableSelf() } catch (_: Exception) {}
+                        result.success(true)
+                    } else result.success(false)
+                }
+                "openBatterySettings" -> {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        result.success(true)
+                    } catch (e: Exception) { result.success(false) }
+                }
+                "openOwnNotificationSettings" -> {
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result.success(true)
+                    } catch (e: Exception) { result.success(false) }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            NOTIFICATION_INSIGHTS_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "hasListenerAccess" -> result.success(
+                    androidx.core.app.NotificationManagerCompat
+                        .getEnabledListenerPackages(this@MainActivity)
+                        .contains(packageName)
+                )
+                "isTrackingEnabled" -> result.success(NotificationStats.isEnabled(this@MainActivity))
+                "setTrackingEnabled" -> {
+                    val on = call.argument<Boolean>("enabled") ?: true
+                    NotificationStats.setEnabled(this@MainActivity, on)
+                    if (on) NotificationInsightsService.reconnect(this@MainActivity)
+                    else NotificationInsightsService.disconnect()
+                    result.success(true)
+                }
+                "openListenerSettings" -> {
+                    try {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        result.success(true)
+                    } catch (e: Exception) { result.success(false) }
+                }
+                "getStats" -> {
+                    val days = (call.argument<Int>("days") ?: 7).coerceIn(1, 14)
+                    result.success(NotificationStats.read(this@MainActivity, days))
+                }
+                "openAppNotificationSettings" -> {
+                    val pkg = call.argument<String>("pkg") ?: ""
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result.success(true)
+                    } catch (e: Exception) { result.success(false) }
                 }
                 else -> result.notImplemented()
             }

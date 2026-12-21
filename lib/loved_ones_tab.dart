@@ -70,8 +70,10 @@ class ShareRequestInfo {
   final String name;
   final ShareStatus status;
   final RelationshipAction action;
+  final DateTime? sentAt;
 
   ShareRequestInfo({
+    this.sentAt,
     required this.email,
     required this.name,
     required this.status,
@@ -170,6 +172,92 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
   bool _addLoading = false;
   String _addError = "";
   String _addSuccess = "";
+  String _resendPrefix = "";
+  DateTime? _resendUntil;
+  Timer? _resendTimer;
+  Timer? _tileTicker;
+  final Set<String> _resending = {};
+  static const Duration _resendWait = Duration(minutes: 2);
+
+  Duration _tileCooldown(ShareRequestInfo r) {
+    final t = r.sentAt;
+    if (t == null) return Duration.zero;
+    final left = t.add(_resendWait).difference(DateTime.now());
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  Future<void> _resendRequest(ShareRequestInfo req) async {
+    final key = "${req.email}|${req.action.name}";
+    if (_resending.contains(key) || _tileCooldown(req) > Duration.zero) return;
+    setState(() => _resending.add(key));
+    try {
+      final db = FirebaseFirestore.instance;
+      final mine = db.collection("shares").doc(widget.userEmail)
+          .collection("connections").doc(req.email);
+      final theirs = db.collection("shares").doc(req.email)
+          .collection("connections").doc(widget.userEmail);
+      final isShare = req.action == RelationshipAction.share;
+      final batch = db.batch();
+      batch.set(mine, {
+        isShare ? "shareCreatedAt" : "requestCreatedAt":
+            FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      batch.set(theirs, {
+        isShare ? "incomingShareCreatedAt" : "incomingRequestCreatedAt":
+            FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      await batch.commit();
+      if (isShare) {
+        final u = await db.collection("users").doc(req.email).get();
+        final registered = u.exists && (u.data()?["verified"] as bool? ?? false);
+        if (!registered) await _sendInviteEmail(req.email);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Request resent to ${req.email}")),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Failed to resend. Please try again.")),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _resending.remove(key));
+    }
+  }
+
+  Duration get _resendLeft {
+    final u = _resendUntil;
+    if (u == null) return Duration.zero;
+    return u.difference(DateTime.now());
+  }
+
+  String _fmtLeft(Duration d) {
+    final secs = d.inSeconds + (d.inMilliseconds % 1000 > 0 ? 1 : 0);
+    return "${secs ~/ 60}m ${(secs % 60).toString().padLeft(2, '0')}s";
+  }
+
+  void _startResendCountdown(String prefix, DateTime until) {
+    _resendTimer?.cancel();
+    _resendPrefix = prefix;
+    _resendUntil = until;
+    _addError = "";
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) return t.cancel();
+      if (_resendLeft <= Duration.zero) {
+        t.cancel();
+        setState(() {
+          _resendUntil = null;
+          _resendPrefix = "";
+        });
+      } else {
+        setState(() {});
+      }
+    });
+    setState(() {});
+  }
 
   // ── Incoming requests ──────────────────────────────────────────────────────
   StreamSubscription? _incomingSub;
@@ -181,6 +269,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
   StreamSubscription? _outgoingSub;
   List<ShareRequestInfo> _outgoingRequests = [];
   bool _outgoingLoading = true;
+  bool _showAllRequests = false;
 
   // ── Accepted shares ────────────────────────────────────────────────────────
   List<SharerInfo> _viewingList = [];
@@ -211,10 +300,18 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
     super.initState();
     _listenIncomingRequests();
     _listenOutgoingRequests();
+    _tileTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_outgoingRequests.any((r) => _tileCooldown(r) > Duration.zero)) {
+        setState(() {});
+      }
+    });
   }
 
   @override
   void dispose() {
+    _resendTimer?.cancel();
+    _tileTicker?.cancel();
     _incomingSub?.cancel();
     _outgoingSub?.cancel();
     _reportSub?.cancel();
@@ -495,6 +592,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
               name: name,
               status: ShareStatus.pending,
               action: RelationshipAction.share,
+              sentAt: (data["shareCreatedAt"] as Timestamp?)?.toDate(),
             ),
           );
         }
@@ -507,6 +605,7 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
               name: name,
               status: ShareStatus.pending,
               action: RelationshipAction.request,
+              sentAt: (data["requestCreatedAt"] as Timestamp?)?.toDate(),
             ),
           );
         }
@@ -650,9 +749,12 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
   Future<void> _addShareTarget() async {
     final target = _emailsInput.text.trim().toLowerCase();
 
+    _resendTimer?.cancel();
     setState(() {
       _addError = "";
       _addSuccess = "";
+      _resendUntil = null;
+      _resendPrefix = "";
     });
 
     if (!_shareMyReport && !_requestTheirReport) {
@@ -693,23 +795,46 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       final shareStatus = data["shareStatus"] as String?;
       final requestStatus = data["requestStatus"] as String?;
 
+      // A pending request may be re-sent after 2 minutes.
+      const resendWait = Duration(minutes: 2);
+      DateTime? waitUntil(Timestamp? ts) {
+        if (ts == null) return null; // unknown age: allow resend
+        final until = ts.toDate().add(resendWait);
+        return until.isAfter(DateTime.now()) ? until : null;
+      }
+
       // Prevent duplicate Share request.
-      if (_shareMyReport &&
-          (shareStatus == "pending" || shareStatus == "accepted")) {
-        setState(() {
-          _addError = "You already have a share request with $target.";
-        });
-        return;
+      if (_shareMyReport) {
+        if (shareStatus == "accepted") {
+          setState(() {
+            _addError = "You already have a share request with $target.";
+          });
+          return;
+        }
+        if (shareStatus == "pending") {
+          final w = waitUntil(data["shareCreatedAt"] as Timestamp?);
+          if (w != null) {
+            _startResendCountdown("Share request already sent to $target.", w);
+            return;
+          }
+        }
       }
 
       // Prevent duplicate Report request.
-      if (_requestTheirReport &&
-          (requestStatus == "pending" || requestStatus == "accepted")) {
-        setState(() {
-          _addError =
-          "You already have a report request with $target.";
-        });
-        return;
+      if (_requestTheirReport) {
+        if (requestStatus == "accepted") {
+          setState(() {
+            _addError = "You already have a report request with $target.";
+          });
+          return;
+        }
+        if (requestStatus == "pending") {
+          final w = waitUntil(data["requestCreatedAt"] as Timestamp?);
+          if (w != null) {
+            _startResendCountdown("Report request already sent to $target.", w);
+            return;
+          }
+        }
       }
     }
 
@@ -1135,6 +1260,24 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
       if (!snap.exists && !_isToday(date)) {
         _clearReportData();
         if (mounted) setState(() => _receivedRawReport = "No report available for this date");
+      } else if (!snap.exists && _isToday(date)) {
+        // They haven't opened the app / uploaded today: show their latest saved day.
+        FirebaseFirestore.instance
+            .collection("reports")
+            .doc(theirEmail)
+            .collection("days")
+            .orderBy(FieldPath.documentId, descending: true)
+            .limit(1)
+            .get()
+            .then((q) {
+          if (!mounted || _viewingEmail != theirEmail) return;
+          if (q.docs.isNotEmpty) {
+            _updateReportFromData(q.docs.first.data());
+          } else {
+            _clearReportData();
+            setState(() => _receivedRawReport = "No report available yet");
+          }
+        }).catchError((_) {});
       } else {
         _updateReportData(snap);
       }
@@ -1613,66 +1756,178 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
               ]),
             ),
           ),
-          GestureDetector(
-            onTap: () => isViewing ? _stopViewingShare(s.email) : _stopSharingWith(s.email),
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: 8),
-              child: Container(
-                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: Colors.red.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.red.withOpacity(0.3)),
-                ),
-                child: Text(
-                  "Stop",
-                  style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.w600),
+          Builder(builder: (_) {
+            final bool beingViewed = isViewing && _viewingEmail == s.email;
+            final bool showView = isViewing && !beingViewed;
+            final Color c = showView ? _accentCyan : Colors.red;
+            return GestureDetector(
+              onTap: () {
+                if (showView) {
+                  _startViewingPerson(s.email, s.name);
+                } else if (isViewing) {
+                  _stopViewingPerson();
+                } else {
+                  _stopSharingWith(s.email);
+                }
+              },
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8),
+                child: Container(
+                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: c.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: c.withOpacity(0.3)),
+                  ),
+                  child: Text(
+                    showView ? "View" : "Stop",
+                    style: TextStyle(color: c, fontSize: 11, fontWeight: FontWeight.w600),
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+          }),
         ]),
       )).toList(),
     );
   }
 
-  Widget _buildPendingRequestsList() {
-    final pendingIncoming = _incomingRequests.where((r) => r.status == ShareStatus.pending).toList();
-    final pendingOutgoing = _outgoingRequests.where((r) => r.status == ShareStatus.pending).toList();
+  List<ShareRequestInfo> _pendingFor(String email) => [
+        ..._incomingRequests.where((r) => r.status == ShareStatus.pending && r.email == email),
+        ..._outgoingRequests.where((r) => r.status == ShareStatus.pending && r.email == email),
+      ];
 
-    if (pendingIncoming.isEmpty && pendingOutgoing.isEmpty) {
+  String _incomingSubtitle(ShareRequestInfo r) => r.action == RelationshipAction.share
+      ? "${r.name} wants to share their report with you"
+      : "${r.name} wants to view your report";
+
+  String _outgoingSubtitle(ShareRequestInfo r) => r.action == RelationshipAction.share
+      ? "Sent to ${r.email} · waiting for acceptance"
+      : "Requested from ${r.email} · waiting for acceptance";
+
+  void _openRequestDetails(String email, String name) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StreamBuilder<int>(
+        stream: Stream.periodic(const Duration(seconds: 1), (i) => i),
+        builder: (_, __) {
+          final incoming = _incomingRequests
+              .where((r) => r.status == ShareStatus.pending && r.email == email)
+              .toList();
+          final outgoing = _outgoingRequests
+              .where((r) => r.status == ShareStatus.pending && r.email == email)
+              .toList();
+          if (incoming.isEmpty && outgoing.isEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted) Navigator.pop(ctx);
+            });
+          }
+          return Container(
+            decoration: BoxDecoration(
+              color: _bgLighter,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            padding: EdgeInsets.fromLTRB(20, 12, 20, 20),
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Center(
+                  child: Container(
+                    width: 40, height: 4, margin: EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(color: _cardBorder, borderRadius: BorderRadius.circular(2)),
+                  ),
+                ),
+                Row(children: [
+                  _sharerAvatar(name),
+                  SizedBox(width: 12),
+                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(name, style: TextStyle(color: _textPrimary, fontSize: 16, fontWeight: FontWeight.w700)),
+                    SizedBox(height: 2),
+                    Text(email, style: TextStyle(color: _textSecondary, fontSize: 12)),
+                  ])),
+                ]),
+                SizedBox(height: 16),
+                for (final r in incoming) _buildPendingRequestTile(r, true, _incomingSubtitle(r)),
+                for (final r in outgoing) _buildPendingRequestTile(r, false, _outgoingSubtitle(r)),
+              ]),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildPendingRequestsList() {
+    // One row per person, however many requests exist with them.
+    final emails = <String>[];
+    final names = <String, String>{};
+    for (final r in [..._incomingRequests, ..._outgoingRequests]) {
+      if (r.status != ShareStatus.pending) continue;
+      if (!names.containsKey(r.email)) emails.add(r.email);
+      names[r.email] = r.name;
+    }
+
+    if (emails.isEmpty) {
       return Padding(
         padding: EdgeInsets.symmetric(vertical: 12),
         child: Text("No pending requests", style: TextStyle(color: _textSecondary, fontSize: 12)),
       );
     }
 
+    final limit = _showAllRequests ? emails.length : 2;
     final children = <Widget>[];
 
-    for (final req in pendingIncoming) {
-      final subtitle = req.action == RelationshipAction.share
-          ? "${req.name} wants to share their report with you"
-          : "${req.name} wants to view your report";
-
+    for (final email in emails.take(limit)) {
+      final name = names[email]!;
+      final items = _pendingFor(email);
       children.add(
-        _buildPendingRequestTile(
-          req,
-          true,
-          subtitle,
+        GestureDetector(
+          onTap: () => _openRequestDetails(email, name),
+          child: Container(
+            margin: EdgeInsets.only(bottom: 8),
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(color: _bgLighter, borderRadius: BorderRadius.circular(12), border: Border.all(color: _cardBorder)),
+            child: Row(children: [
+              _sharerAvatar(name),
+              SizedBox(width: 12),
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(name, style: TextStyle(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+                SizedBox(height: 2),
+                Text(email, style: TextStyle(color: _textSecondary, fontSize: 11), overflow: TextOverflow.ellipsis),
+              ])),
+              Container(
+                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.orange.withOpacity(0.3)),
+                ),
+                child: Text(
+                  items.length > 1 ? "${items.length} pending" : "Pending",
+                  style: TextStyle(color: Colors.orange, fontSize: 11, fontWeight: FontWeight.w600),
+                ),
+              ),
+              SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded, color: _textSecondary),
+            ]),
+          ),
         ),
       );
     }
 
-    for (final req in pendingOutgoing) {
-      final subtitle = req.action == RelationshipAction.share
-          ? "Waiting for ${req.name} to accept your share"
-          : "Waiting for ${req.name} to share their report";
-
+    if (emails.length > 2) {
       children.add(
-        _buildPendingRequestTile(
-          req,
-          false,
-          subtitle,
+        Align(
+          alignment: Alignment.center,
+          child: TextButton(
+            onPressed: () => setState(() => _showAllRequests = !_showAllRequests),
+            child: Text(
+              _showAllRequests ? "See less" : "See all people (${emails.length - 2} more)",
+              style: TextStyle(color: _accentCyan, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
         ),
       );
     }
@@ -1728,18 +1983,52 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
             ),
           ])
         else
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: Colors.orange.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.orange.withOpacity(0.3)),
-            ),
-            child: Text(
-              "Pending",
-              style: TextStyle(color: Colors.orange, fontSize: 11, fontWeight: FontWeight.w600),
-            ),
-          ),
+          Builder(builder: (_) {
+            final left = _tileCooldown(req);
+            final busy = _resending.contains("${req.email}|${req.action.name}");
+            final ready = left == Duration.zero && !busy;
+            final secs = left.inSeconds + (left.inMilliseconds % 1000 > 0 ? 1 : 0);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.orange.withOpacity(0.3)),
+                  ),
+                  child: Text(
+                    req.action == RelationshipAction.share ? "Pending share" : "Pending request",
+                    style: TextStyle(color: Colors.orange, fontSize: 10, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                SizedBox(height: 6),
+                GestureDetector(
+                  onTap: ready ? () => _resendRequest(req) : null,
+                  child: Container(
+                    padding: EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: _accentCyan.withOpacity(ready ? 0.15 : 0.05),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: _accentCyan.withOpacity(ready ? 0.4 : 0.15)),
+                    ),
+                    child: busy
+                        ? SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2, color: _accentCyan))
+                        : Row(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.refresh_rounded, size: 13, color: ready ? _accentCyan : _textSecondary),
+                            SizedBox(width: 4),
+                            Text(
+                              ready ? "Resend" : "${secs ~/ 60}:${(secs % 60).toString().padLeft(2, '0')}",
+                              style: TextStyle(color: ready ? _accentCyan : _textSecondary, fontSize: 11, fontWeight: FontWeight.w600),
+                            ),
+                          ]),
+                  ),
+                ),
+              ],
+            );
+          }),
       ]),
     );
   }
@@ -1862,15 +2151,15 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
 
               SizedBox(height: 16),
 
-              if (_incomingRequests.isNotEmpty)
+              if (_incomingRequests.isNotEmpty || _outgoingRequests.isNotEmpty)
                 _sectionCard(
                   icon: Icons.mail_rounded,
                   title: "Share Requests",
-                  subtitle: "Accept or decline requests",
+                  subtitle: "Incoming and sent requests",
                   child: _buildPendingRequestsList(),
                 ),
 
-              if (_incomingRequests.isNotEmpty)
+              if (_incomingRequests.isNotEmpty || _outgoingRequests.isNotEmpty)
                 SizedBox(height: 16),
 
               _sectionCard(
@@ -1881,6 +2170,20 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                   SizedBox(height: 12),
                   TextField(
                     controller: _emailsInput,
+                    onChanged: (v) {
+                      if (v.trim().isEmpty &&
+                          (_addError.isNotEmpty ||
+                              _addSuccess.isNotEmpty ||
+                              _resendUntil != null)) {
+                        _resendTimer?.cancel();
+                        setState(() {
+                          _addError = "";
+                          _addSuccess = "";
+                          _resendUntil = null;
+                          _resendPrefix = "";
+                        });
+                      }
+                    },
                     keyboardType: TextInputType.emailAddress,
                     style: TextStyle(color: _textPrimary),
                     decoration: _dec("Email address", Icons.email_outlined),
@@ -1921,6 +2224,8 @@ class _LovedOnesTabState extends State<LovedOnesTab> {
                   SizedBox(height: 12),
                   if (_addError.isNotEmpty)
                     Padding(padding: EdgeInsets.only(bottom: 10), child: Text(_addError, style: TextStyle(color: Colors.redAccent, fontSize: 12))),
+                  if (_resendUntil != null && _resendLeft > Duration.zero)
+                    Padding(padding: EdgeInsets.only(bottom: 10), child: Text("$_resendPrefix You can resend in ${_fmtLeft(_resendLeft)}.", style: TextStyle(color: Colors.redAccent, fontSize: 12))),
                   if (_addSuccess.isNotEmpty)
                     Padding(padding: EdgeInsets.only(bottom: 10), child: Text(_addSuccess, style: TextStyle(color: _accentCyan, fontSize: 12))),
                   SizedBox(

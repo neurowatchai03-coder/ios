@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
-import 'services/email_service.dart';
+import 'register_screen.dart';
+import 'services/auth_api.dart';
 import 'theme_manager.dart';
 
 ////////////////////////////////////////////////////////////
@@ -20,8 +20,11 @@ import 'theme_manager.dart';
 class OtpScreen extends StatefulWidget {
   final String email;
   final String name;
+  final String password;
+  /// 'register' (new account) or 'migrate' (existing Firestore-only account)
+  final String purpose;
 
-  const OtpScreen({super.key, required this.email, required this.name});
+  const OtpScreen({super.key, required this.email, required this.name, required this.password, this.purpose = 'register'});
 
   @override
   State<OtpScreen> createState() => _OtpScreenState();
@@ -91,7 +94,6 @@ class _OtpScreenState extends State<OtpScreen> {
   void initState() {
     super.initState();
     _startTimer();
-    _fetchOtpCreatedTime();
   }
 
   @override
@@ -99,48 +101,6 @@ class _OtpScreenState extends State<OtpScreen> {
     _otpCtrl.dispose();
     _timer.cancel();
     super.dispose();
-  }
-
-  // ── Fetch OTP created time from Firestore ────────────────────────────────
-  Future<void> _fetchOtpCreatedTime() async {
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection("users")
-          .doc(widget.email)
-          .get();
-
-      if (doc.exists) {
-        final otpCreatedAtStr = doc.data()?["otpCreatedAt"] as String?;
-        if (otpCreatedAtStr != null) {
-          _otpCreatedAt = DateTime.parse(otpCreatedAtStr);
-          _updateTimerFromCreatedTime();
-        }
-      }
-    } catch (e) {
-      debugPrint("Error fetching OTP created time: $e");
-    }
-  }
-
-  // ── Update timer based on OTP creation time ───────────────────────────────
-  void _updateTimerFromCreatedTime() {
-    if (_otpCreatedAt == null) return;
-
-    final now = DateTime.now();
-    final elapsed = now.difference(_otpCreatedAt!).inSeconds;
-    final remaining = 600 - elapsed; // 600 = 10 minutes
-
-    if (remaining <= 0) {
-      setState(() {
-        _secondsRemaining = 0;
-        _canResend = true;
-      });
-      _timer.cancel();
-    } else {
-      setState(() {
-        _secondsRemaining = remaining;
-        _canResend = false;
-      });
-    }
   }
 
   // ── Start countdown timer ─────────────────────────────────────────────────
@@ -181,52 +141,15 @@ class _OtpScreenState extends State<OtpScreen> {
     setState(() { _loading = true; _error = ""; });
 
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection("users")
-          .doc(widget.email)
-          .get();
-
-      if (!doc.exists) {
+      final res = await AuthApi.verify(widget.purpose, widget.email, otp, widget.password, name: widget.name);
+      if (!res.ok) {
         setState(() {
-          _error = "User not found. Please register again.";
+          _error = res.error ?? "Verification failed. Please try again.";
           _loading = false;
+          if (res.code == 'expired' || res.code == 'locked') _canResend = true;
         });
         return;
       }
-
-      final data = doc.data()!;
-      final storedOtp = data["otp"] as String? ?? "";
-      final otpCreatedAtStr = data["otpCreatedAt"] as String?;
-
-      // Check if OTP matches
-      if (storedOtp != otp) {
-        setState(() {
-          _error = "Invalid OTP. Please try again.";
-          _loading = false;
-        });
-        return;
-      }
-
-      // Check if OTP has expired (10 minutes)
-      if (otpCreatedAtStr != null) {
-        final otpCreatedAt = DateTime.parse(otpCreatedAtStr);
-        final now = DateTime.now();
-        final elapsedSeconds = now.difference(otpCreatedAt).inSeconds;
-
-        if (elapsedSeconds > 600) {
-          setState(() {
-            _error = "OTP expired. Request a new one.";
-            _loading = false;
-          });
-          return;
-        }
-      }
-
-      // Mark user as verified
-      await FirebaseFirestore.instance
-          .collection("users")
-          .doc(widget.email)
-          .update({"verified": true});
 
       setState(() { _loading = false; _verified = true; });
 
@@ -251,74 +174,22 @@ class _OtpScreenState extends State<OtpScreen> {
     setState(() { _resending = true; _error = ""; });
 
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection("users")
-          .doc(widget.email)
-          .get();
-
-      if (!doc.exists) {
-        setState(() {
-          _error = "User not found. Please register again.";
-          _resending = false;
-        });
-        return;
-      }
-
-      final data = doc.data()!;
-      final otpCreatedAtStr = data["otpCreatedAt"] as String?;
-      String newOtp = data["otp"] as String? ?? "";
-      DateTime otpCreatedAt = DateTime.now();
-
-      // Check if 10 minutes have passed
-      if (otpCreatedAtStr != null) {
-        otpCreatedAt = DateTime.parse(otpCreatedAtStr);
-        final now = DateTime.now();
-        final elapsedSeconds = now.difference(otpCreatedAt).inSeconds;
-
-        if (elapsedSeconds > 600) {
-          // 10 minutes passed: Generate NEW OTP
-          newOtp = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000))
-              .toString();
-          otpCreatedAt = DateTime.now();
-
-          await FirebaseFirestore.instance
-              .collection("users")
-              .doc(widget.email)
-              .update({
-            "otp": newOtp,
-            "otpCreatedAt": otpCreatedAt.toIso8601String(),
-          });
-
-          // Reset timer
-          _timer.cancel();
-          setState(() {
-            _secondsRemaining = 600;
-            _canResend = false;
-            _otpCreatedAt = otpCreatedAt;
-          });
-          _startTimer();
-        }
-      }
-
-      // Send OTP email (same or new)
-      final sent = await EmailService.sendOtpEmail(
-        email: widget.email,
-        otp: newOtp,
-      );
-
-      setState(() { _resending = false; });
+      final res = await AuthApi.start(widget.purpose, widget.email,
+          name: widget.name, password: widget.password);
 
       if (!mounted) return;
-
-      if (sent) {
-        setState(() {
+      setState(() {
+        _resending = false;
+        if (res.ok) {
           _error = "OTP sent successfully!";
-        });
-      } else {
-        setState(() {
-          _error = "Failed to send OTP. Please try again.";
-        });
-      }
+          _timer.cancel();
+          _secondsRemaining = 600;
+          _canResend = false;
+          _startTimer();
+        } else {
+          _error = res.error ?? "Failed to send OTP. Please try again.";
+        }
+      });
     } catch (e) {
       setState(() {
         _error = "Resend failed. Please try again.";
@@ -401,14 +272,19 @@ class _OtpScreenState extends State<OtpScreen> {
     }
 
     // Regular OTP verification screen
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _goBackToRegister();
+      },
+      child: Scaffold(
       backgroundColor: _bgDarkest,
       appBar: AppBar(
         backgroundColor: _bgDarkest,
         elevation: 0,
         leading: IconButton(
           icon: Icon(Icons.arrow_back_rounded, color: _accentCyan),
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _goBackToRegister,
         ),
         title: Text(
           "Verify Email",
@@ -598,6 +474,12 @@ class _OtpScreenState extends State<OtpScreen> {
           ),
         ),
       ),
+    ));
+  }
+
+  void _goBackToRegister() {
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const RegisterScreen()),
     );
   }
 }

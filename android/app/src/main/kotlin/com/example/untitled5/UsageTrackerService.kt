@@ -95,6 +95,21 @@ class UsageTrackerService : Service() {
         private const val CONTINUOUS_GAP_MS = 5_000L
         private const val LOOKBACK_MS = ORPHAN_SESSION_CAP_MS
 
+        // Packages that commonly run Custom Tabs / embedded WebViews on behalf of another
+        // app (ads, "open in browser" links, embedded livestream chrome). A short session of
+        // one of these, bracketed by the same app on both sides, is folded into that app
+        // instead of being reported separately — see reattributeBracketedBrowserSessions().
+        private val BROWSER_HOST_PACKAGES = setOf(
+            "com.android.chrome", "com.android.webview", "com.google.android.webview",
+            "com.android.browser", "com.sec.android.app.sbrowser"
+        )
+        private const val BRACKETED_BROWSER_FOLD_MS = 2 * 60_000L
+
+        // The Google app opening search results in a Chrome Custom Tab is near-certain
+        // (not just a plausible guess like other apps), so it gets a longer fold window.
+        private val EXTENDED_FOLD_BRACKETS = setOf("com.google.android.googlequicksearchbox")
+        private const val EXTENDED_BRACKETED_BROWSER_FOLD_MS = 10 * 60_000L
+
         // Only things Digital Wellbeing also ignores: launchers, System UI, recents and the
         // bare "android" package. Everything else (Settings, Phone, photo editors, Play
         // services...) is real foreground time and is now counted.
@@ -219,7 +234,84 @@ class UsageTrackerService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "computeUsage error: ${e.message}")
             }
-            return UsageResult(raw, pickups)
+
+            // Picture-in-picture: the app above only ever has ONE package "resumed" at a
+            // time, so an app playing video in a small PiP window while another app is in
+            // full-screen foreground loses that time entirely. Add it back in separately —
+            // it legitimately overlaps the segment of whichever app is actually foreground.
+            // Defensively subtract any overlap with that SAME package's own normally-tracked
+            // segments first, so a detection glitch can never double-count its time.
+            try {
+                PipUsageTracker.getPipSegmentsForWindow(context, windowStart, windowEnd).forEach { seg ->
+                    if (seg.pkg in EXCLUDED_PACKAGES || seg.pkg == context.packageName) return@forEach
+                    var pieces = listOf(seg.start to seg.end)
+                    raw.filter { it.pkg == seg.pkg }.forEach { existing ->
+                        pieces = pieces.flatMap { (s, e) ->
+                            if (existing.end <= s || existing.start >= e) listOf(s to e)
+                            else listOfNotNull(
+                                if (existing.start > s) s to existing.start else null,
+                                if (existing.end < e) existing.end to e else null
+                            )
+                        }
+                    }
+                    pieces.forEach { (s, e) -> if (e > s) raw.add(Seg(seg.pkg, s, e)) }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error merging PiP segments: ${e.message}")
+            }
+
+            // Floor against Android's own per-app totals (what Digital Wellbeing reads) for
+            // "today". Event replay can lose time to ad activities, PiP, or missed events;
+            // if the system reports more foreground time for a package, add back the gap.
+            try {
+                val cal0 = Calendar.getInstance().apply { timeInMillis = windowStart }
+                val isDayStart = cal0.get(Calendar.HOUR_OF_DAY) == 0 && cal0.get(Calendar.MINUTE) == 0 &&
+                    cal0.get(Calendar.SECOND) == 0
+                if (isDayStart && windowEnd - windowStart <= 86_400_000L + 3_600_000L) {
+                    val stats = usageMapViaStats(context, windowStart, windowEnd)
+                    val mine = mutableMapOf<String, Long>()
+                    raw.forEach { mine[it.pkg] = (mine[it.pkg] ?: 0L) + (it.end - it.start) }
+                    stats.forEach { (pkg, sysMs) ->
+                        if (pkg == context.packageName) return@forEach
+                        val gap = sysMs - (mine[pkg] ?: 0L)
+                        if (gap >= 5_000L) {
+                            val anchor = raw.filter { it.pkg == pkg }.maxOfOrNull { it.end } ?: windowEnd
+                            val end = minOf(anchor, windowEnd)
+                            val start = maxOf(windowStart, end - gap)
+                            if (end > start) raw.add(Seg(pkg, start, end))
+                            Log.d(TAG, "USAGE_FLOOR pkg=$pkg addedMs=${end - start} sysMs=$sysMs")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error applying usage floor: ${e.message}")
+            }
+
+            return UsageResult(reattributeBracketedBrowserSessions(raw), pickups)
+        }
+
+        /**
+         * Folds a short browser/WebView segment into the app that runs immediately before
+         * AND after it (same package on both sides) — the common signature of a Custom Tab
+         * or embedded WebView opened by that app (ads, in-app links, embedded video chrome)
+         * rather than the user deliberately switching to the browser. Sorted by start first
+         * so list-adjacency means time-adjacency (PiP segments are appended out of order).
+         */
+        private fun reattributeBracketedBrowserSessions(raw: List<Seg>): List<Seg> {
+            if (raw.size < 3) return raw
+            val out = raw.sortedBy { it.start }.toMutableList()
+            for (i in 1 until out.size - 1) {
+                val cur = out[i]
+                if (cur.pkg !in BROWSER_HOST_PACKAGES) continue
+                val prev = out[i - 1]
+                val next = out[i + 1]
+                if (prev.pkg != next.pkg || prev.pkg in BROWSER_HOST_PACKAGES) continue
+                val foldLimit = if (prev.pkg in EXTENDED_FOLD_BRACKETS)
+                    EXTENDED_BRACKETED_BROWSER_FOLD_MS else BRACKETED_BROWSER_FOLD_MS
+                if (cur.end - cur.start > foldLimit) continue
+                out[i] = Seg(prev.pkg, cur.start, cur.end)
+            }
+            return out
         }
 
         // ---------- Live foreground tracker (incremental, replaces the 2-second window) ----------
@@ -848,6 +940,25 @@ class UsageTrackerService : Service() {
                             result.success(null)
                         } catch (e: Exception) { result.error("ERROR", e.message, null) }
                     }
+                    "hasUsagePermission" -> {
+                        result.success(hasUsagePermission(context))
+                    }
+                    "isIgnoringBatteryOptimizations" -> {
+                        try {
+                            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                            result.success(pm.isIgnoringBatteryOptimizations(context.packageName))
+                        } catch (e: Exception) { result.error("ERROR", e.message, null) }
+                    }
+                    "hasNotificationPermission" -> {
+                        try {
+                            val granted = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                androidx.core.content.ContextCompat.checkSelfPermission(
+                                    context, android.Manifest.permission.POST_NOTIFICATIONS
+                                ) == PackageManager.PERMISSION_GRANTED
+                            } else true
+                            result.success(granted)
+                        } catch (e: Exception) { result.error("ERROR", e.message, null) }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -1339,9 +1450,11 @@ class UsageTrackerService : Service() {
                 if (!currentForegroundApp.isNullOrEmpty()) {
                     AppTimerEnforcer.setForegroundPackage(currentForegroundApp)
 
-                    if (AppTimerEnforcer.getTimerForApp(currentForegroundApp) != null) {
+                    val fgLimit = AppTimerEnforcer.getTimerForApp(currentForegroundApp)
+                    if (fgLimit != null) {
                         val liveMins = getTodayUsageMinutesForPackage(applicationContext, currentForegroundApp)
                         AppTimerEnforcer.updateUsage(currentForegroundApp, liveMins)
+                        WellbeingCoach.checkLimit(applicationContext, currentForegroundApp, liveMins, fgLimit)
                     }
 
                     if (AppTimerEnforcer.isOverLimit(currentForegroundApp)) {
@@ -1380,6 +1493,7 @@ class UsageTrackerService : Service() {
                 Log.e(TAG, "✗ Error in timer enforcement loop: ${e.message}")
             }
 
+            WellbeingCoach.tick(applicationContext)
             handler.postDelayed(this, 250L)
         }
     }

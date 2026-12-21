@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
 import 'dart:math';
 
 import 'login_screen.dart';
-import 'services/email_service.dart';
+import 'services/auth_api.dart';
 import 'theme_manager.dart';
 
 ////////////////////////////////////////////////////////////
@@ -193,50 +192,21 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     });
 
     try {
-      final doc = await FirebaseFirestore.instance.collection("users").doc(email).get();
-
-      if (!doc.exists) {
-        setState(() {
-          _error = "No account found with this email";
-          _loading = false;
-          _emailHasError = true;
-        });
-        return;
-      }
-
-      final data = doc.data()!;
-      if ((data["verified"] as bool? ?? false) == false) {
-        setState(() {
-          _error = "Please verify your email first";
-          _loading = false;
-          _emailHasError = true;
-        });
-        return;
-      }
-
-      final code = _generateCode();
-
-      await FirebaseFirestore.instance.collection("users").doc(email).update({
-        "resetCode": code,
-        "resetCodeTimestamp": FieldValue.serverTimestamp(),
-      });
-
-      final emailSent = await EmailService.sendResetCodeEmail(email: email, code: code);
+      final res = await AuthApi.start('reset', email);
 
       setState(() { _loading = false; });
 
       if (!mounted) return;
 
-      if (!emailSent) {
+      if (!res.ok && res.retryAfter == null) {
         setState(() {
-          _error = "Failed to send reset code. Please try again.";
+          _error = res.error ?? "Failed to send reset code. Please try again.";
           _emailHasError = true;
         });
         return;
       }
 
       setState(() {
-        _generatedCode = code;
         _userEmail = email;
         _step = 1;
         _error = "";
@@ -275,32 +245,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     });
 
     try {
-      final doc = await FirebaseFirestore.instance.collection("users").doc(_userEmail).get();
-      final data = doc.data()!;
-      final storedCode = data["resetCode"] as String? ?? "";
-
-      if (storedCode != code) {
-        setState(() {
-          _error = "Invalid code. Please try again.";
-          _loading = false;
-          _codeHasError = true;
-        });
-        return;
-      }
-
-      final timestamp = data["resetCodeTimestamp"] as Timestamp?;
-      if (timestamp != null) {
-        final expiryTime = timestamp.toDate().add(const Duration(minutes: 10));
-        if (DateTime.now().isAfter(expiryTime)) {
-          setState(() {
-            _error = "Code has expired. Please request a new one.";
-            _loading = false;
-            _codeHasError = true;
-          });
-          return;
-        }
-      }
-
+      FocusManager.instance.primaryFocus?.unfocus();
       setState(() {
         _step = 2;
         _loading = false;
@@ -328,29 +273,21 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     });
 
     try {
-      final code = _generateCode();
-
-      await FirebaseFirestore.instance.collection("users").doc(_userEmail).update({
-        "resetCode": code,
-        "resetCodeTimestamp": FieldValue.serverTimestamp(),
-      });
-
-      final emailSent = await EmailService.sendResetCodeEmail(email: _userEmail, code: code);
+      final res = await AuthApi.start('reset', _userEmail);
 
       setState(() { _loading = false; });
 
       if (!mounted) return;
 
-      if (!emailSent) {
+      if (!res.ok) {
         setState(() {
-          _error = "Failed to resend code. Please try again.";
+          _error = res.error ?? "Failed to resend code. Please try again.";
           _codeHasError = true;
         });
         return;
       }
 
       setState(() {
-        _generatedCode = code;
         _codeCtrl.clear();
         debugPrint("Reset code resent to $_userEmail");
       });
@@ -389,11 +326,15 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     setState(() { _loading = true; });
 
     try {
-      await FirebaseFirestore.instance.collection("users").doc(_userEmail).update({
-        "password": password,
-        "resetCode": FieldValue.delete(),
-        "resetCodeTimestamp": FieldValue.delete(),
-      });
+      final res = await AuthApi.verify('reset', _userEmail, _codeCtrl.text.trim(), password);
+      if (!res.ok) {
+        setState(() {
+          _loading = false;
+          _error = res.error ?? "Failed to reset password. Please try again.";
+          if (res.code != null) { _step = 1; _codeHasError = true; }
+        });
+        return;
+      }
 
       setState(() { _loading = false; });
 
@@ -750,8 +691,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
 
                     // New Password
                     TextField(
+                      key: const ValueKey('new_password_field'),
                       controller: _passwordCtrl,
                       obscureText: _obscurePass,
+                      keyboardType: TextInputType.visiblePassword,
                       style: TextStyle(color: _textPrimary),
                       onChanged: (_) => _validatePassword(),
                       decoration: _dec(
@@ -786,8 +729,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
 
                     // Confirm Password
                     TextField(
+                      key: const ValueKey('confirm_password_field'),
                       controller: _confirmCtrl,
                       obscureText: _obscureConfirm,
+                      keyboardType: TextInputType.visiblePassword,
                       style: TextStyle(color: _textPrimary),
                       onChanged: (_) => _validateConfirm(),
                       onSubmitted: (_) => _resetPassword(),

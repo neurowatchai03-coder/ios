@@ -8,9 +8,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
-import 'dashboard.dart';
 import 'ai_service.dart';
 import 'theme_manager.dart';
+import 'permission_onboarding_screen.dart';
 
 // Only import workmanager on Android
 import 'package:workmanager/workmanager.dart' as wm
@@ -154,19 +154,34 @@ State<SplashScreen> createState() => _SplashScreenState();
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+bool _started = false;
+
 @override
-void initState() {
-super.initState();
-_initAndNavigate();
+void didChangeDependencies() {
+super.didChangeDependencies();
+if (_started) return;
+_started = true;
+precacheImage(const AssetImage('assets/splash_logo.png'), context)
+.whenComplete(_initAndNavigate);
 }
 
 Future<void> _initAndNavigate() async {
 try {
+final minDelay = Future.delayed(const Duration(milliseconds: 2000));
 final prefs = await SharedPreferences.getInstance();
-final loggedIn = prefs.getBool("loggedIn") ?? false;
-final userEmail = prefs.getString("userEmail") ?? "";
-final userName = prefs.getString("userName") ?? "";
+// Session comes from Firebase Authentication, not a local flag.
+final authUser = FirebaseAuth.instance.currentUser;
+final loggedIn = authUser != null;
+final userEmail = (authUser?.email ?? "").toLowerCase();
+final userName = prefs.getString("userName") ?? authUser?.displayName ?? "";
+if (loggedIn && userEmail.isNotEmpty && prefs.getString("userEmail") != userEmail) {
+await prefs.setString("userEmail", userEmail);
+await prefs.setString("flutter.userEmail", userEmail);
+await prefs.setString("flutter.flutter.userEmail", userEmail);
+await prefs.setBool("loggedIn", true);
+}
 
+await minDelay;
 if (loggedIn && userEmail.isNotEmpty) {
 if (!mounted) return;
 
@@ -177,7 +192,7 @@ await notifyUserLoggedIn();
 
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(
-builder: (_) => Dashboard(
+builder: (_) => PermissionOnboardingScreen(
 userEmail: userEmail,
 userName: userName,
 ),
@@ -206,6 +221,7 @@ body: SizedBox.expand(
 child: Image.asset(
 'assets/splash_logo.png',
 fit: BoxFit.cover,
+gaplessPlayback: true,
 ),
 ),
 );

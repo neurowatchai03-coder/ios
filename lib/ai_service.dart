@@ -16,6 +16,7 @@ class AiService {
       String prompt, {
         double temperature = 0.7,
         int maxTokens = 500,
+        Duration timeout = const Duration(seconds: 15),
       }) async {
     try {
       final response = await http.post(
@@ -29,7 +30,7 @@ class AiService {
           'temperature': temperature,
           'maxTokens':   maxTokens,
         }),
-      ).timeout(const Duration(seconds: 15)); // ← Reduced from 30 to 15 sec
+      ).timeout(timeout);
 
       final body = jsonDecode(response.body) as Map<String, dynamic>;
 

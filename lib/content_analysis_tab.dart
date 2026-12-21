@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'ai_service.dart';
 import 'theme_manager.dart';
 import 'main.dart';
+import 'wellness_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // ── Theme-aware design tokens ───────────────────────────────────────────────
 
@@ -52,7 +54,13 @@ class _OverusedApp {
 }
 
 class SleepTimersTab extends StatefulWidget {
-  SleepTimersTab({super.key});
+  /// Daily screen-time totals (minutes) keyed by yyyy-MM-dd, used for the weekly score.
+  final Map<String, int> weeklyTotals;
+
+  /// Plain-text summary of today's usage, used as context for the AI daily report.
+  final String usageContext;
+
+  SleepTimersTab({super.key, this.weeklyTotals = const {}, this.usageContext = ""});
 
   @override
   State<SleepTimersTab> createState() => _SleepTimersTabState();
@@ -89,6 +97,326 @@ class _SleepTimersTabState extends State<SleepTimersTab> {
   bool _midnightLoading = true;
   String _midnightError = '';
   int _midnightTotalMins = 0;
+  WeeklyScore? _weeklyScore;
+  bool _scoreLoaded = false;
+
+  String _dailyReport = "";
+  String _dailyReportTime = "";
+  bool _reportBusy = false;
+  String _reportError = "";
+
+  String get _reportKey => 'ai_daily_report_${WellnessStore.dateKey(DateTime.now())}';
+
+  Future<void> _loadSavedReport() async {
+    final p = await SharedPreferences.getInstance();
+    final text = p.getString(_reportKey) ?? "";
+    final time = p.getString('${_reportKey}_time') ?? "";
+    if (!mounted) return;
+    setState(() {
+      _dailyReport = text;
+      _dailyReportTime = time;
+    });
+  }
+
+  Future<void> _generateDailyReport() async {
+    if (_reportBusy) return;
+    setState(() {
+      _reportBusy = true;
+      _reportError = "";
+    });
+    try {
+      final today = DateTime.now();
+      final sessions = await WellnessStore.sessionsFor(today);
+      final goals = await WellnessStore.goalsFor(today);
+      final done = goals.where((g) => g.done).length;
+      final (riskPts, riskLevel, riskWhy) = _riskInfo();
+      final facts = <String>[
+        widget.usageContext.isEmpty ? "usage today: not available" : "usage today: ${widget.usageContext}",
+        "late-night screen time: ${_fmtMins(_midnightTotalMins)}",
+        "risk level: $riskLevel ($riskPts/100)${riskWhy.isEmpty ? '' : ' because ' + riskWhy.join('; ')}",
+        "focus sessions completed today: $sessions",
+        "goals completed: $done of ${goals.length}",
+        if (_weeklyScore != null) "weekly wellness score: ${_weeklyScore!.total}/100",
+      ].join("\n");
+
+      final prompt = """
+You are a supportive digital wellbeing coach inside the ScreeBit app.
+Write a short daily report for the user from these facts:
+$facts
+
+Rules:
+1. Write 3 to 5 sentences of plain text.
+2. Start with how the day went overall, then one thing they did well, then two specific, practical suggestions for tomorrow.
+3. Mention real numbers and app names from the facts only. Do not invent data.
+4. Do not include markdown, bullet points, asterisks, emojis, quotes, or headings.
+5. Do not give medical advice.
+""";
+      final text = (await AiService.generate(prompt, maxTokens: 350)).trim();
+      final now = TimeOfDay.now();
+      final time = "${now.hourOfPeriod == 0 ? 12 : now.hourOfPeriod}:${now.minute.toString().padLeft(2, '0')} ${now.period == DayPeriod.am ? 'AM' : 'PM'}";
+      final p = await SharedPreferences.getInstance();
+      await p.setString(_reportKey, text);
+      await p.setString('${_reportKey}_time', time);
+      if (!mounted) return;
+      setState(() {
+        _dailyReport = text;
+        _dailyReportTime = time;
+        _reportBusy = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _reportBusy = false;
+        _reportError = "Couldn't create your report. Check your connection and try again.";
+      });
+    }
+  }
+
+  Widget _buildDailyReportCard() {
+    return Container(
+      padding: EdgeInsets.all(_cardPadding),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(_cardBorderRadius),
+        border: Border.all(color: _cardBorder),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(color: _accentCyan.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+            child: Icon(Icons.auto_awesome_rounded, color: _accentCyan, size: 20),
+          ),
+          SizedBox(width: 12),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text("AI daily report",
+                  style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
+              if (_dailyReportTime.isNotEmpty)
+                Text("Updated $_dailyReportTime", style: TextStyle(color: _textSecondary, fontSize: 11)),
+            ]),
+          ),
+          if (_dailyReport.isNotEmpty && !_reportBusy)
+            IconButton(
+              tooltip: "Refresh report",
+              onPressed: _generateDailyReport,
+              icon: Icon(Icons.refresh_rounded, color: _accentCyan),
+            ),
+        ]),
+        SizedBox(height: 12),
+        if (_reportBusy)
+          Row(children: [
+            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: _accentCyan)),
+            SizedBox(width: 10),
+            Text("Writing your report...", style: TextStyle(color: _textSecondary, fontSize: 13)),
+          ])
+        else if (_dailyReport.isNotEmpty)
+          Text(_dailyReport, style: TextStyle(color: _textPrimary, fontSize: 13, height: 1.5))
+        else
+          Text("Get a short summary of your day with tips for tomorrow.",
+              style: TextStyle(color: _textSecondary, fontSize: 13, height: 1.5)),
+        if (_reportError.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(_reportError, style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+          ),
+        if (_dailyReport.isEmpty && !_reportBusy) ...[
+          SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _generateDailyReport,
+              icon: Icon(Icons.auto_awesome_rounded, size: 18),
+              label: Text("Generate report", style: TextStyle(fontWeight: FontWeight.w600)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _accentCyan,
+                foregroundColor: _bgDarkest,
+                elevation: 0,
+                padding: EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+          ),
+        ],
+      ]),
+    );
+  }
+
+  Future<void> _loadWeeklyScore() async {
+    final sc = await WellnessStore.weeklyScore(widget.weeklyTotals);
+    if (!mounted) return;
+    setState(() {
+      _weeklyScore = sc;
+      _scoreLoaded = true;
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant SleepTimersTab old) {
+    super.didUpdateWidget(old);
+    if (old.weeklyTotals.length != widget.weeklyTotals.length) _loadWeeklyScore();
+  }
+
+  /// 0 to 100 risk from late-night use, over-used apps and today's total screen time.
+  (int, String, List<String>) _riskInfo() {
+    var pts = 0;
+    final why = <String>[];
+    if (_midnightTotalMins >= 60) {
+      pts += 40;
+      why.add("Late-night use: ${_fmtMins(_midnightTotalMins)}");
+    } else if (_midnightTotalMins > 0) {
+      pts += 20;
+      why.add("Some late-night use: ${_fmtMins(_midnightTotalMins)}");
+    }
+    if (_overusedApps.isNotEmpty) {
+      pts += (_overusedApps.length * 15).clamp(0, 40);
+      why.add("${_overusedApps.length} app${_overusedApps.length == 1 ? '' : 's'} used for long stretches");
+    }
+    final now = DateTime.now();
+    final key = WellnessStore.dateKey(now);
+    final today = widget.weeklyTotals[key] ?? 0;
+    if (today >= 360) {
+      pts += 20;
+      why.add("Screen time over 6h today");
+    } else if (today >= 240) {
+      pts += 10;
+      why.add("Screen time over 4h today");
+    }
+    pts = pts.clamp(0, 100);
+    final level = pts >= 60 ? "High" : pts >= 30 ? "Moderate" : "Low";
+    return (pts, level, why);
+  }
+
+  Widget _buildScoreCard() {
+    final sc = _weeklyScore;
+    final delta = (sc?.previousTotal != null) ? sc!.total - sc.previousTotal! : null;
+    Widget bar(String label, int? v) => Padding(
+          padding: EdgeInsets.only(top: 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Expanded(child: Text(label, style: TextStyle(color: _textSecondary, fontSize: 12))),
+              Text(v == null ? "No data" : "$v", style: TextStyle(color: _textSecondary, fontSize: 12)),
+            ]),
+            SizedBox(height: 4),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: (v ?? 0) / 100,
+                minHeight: 6,
+                backgroundColor: _cardBorder,
+                valueColor: AlwaysStoppedAnimation(_accentCyan),
+              ),
+            ),
+          ]),
+        );
+
+    return Container(
+      padding: EdgeInsets.all(_cardPadding),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(_cardBorderRadius),
+        border: Border.all(color: _cardBorder),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          SizedBox(
+            width: 78,
+            height: 78,
+            child: Stack(alignment: Alignment.center, children: [
+              SizedBox(
+                width: 78,
+                height: 78,
+                child: CircularProgressIndicator(
+                  value: (sc?.total ?? 0) / 100,
+                  strokeWidth: 8,
+                  backgroundColor: _cardBorder,
+                  valueColor: AlwaysStoppedAnimation(_accentCyan),
+                  strokeCap: StrokeCap.round,
+                ),
+              ),
+              Text(sc == null ? "-" : "${sc.total}",
+                  style: TextStyle(color: _textPrimary, fontSize: 22, fontWeight: FontWeight.w700)),
+            ]),
+          ),
+          SizedBox(width: 16),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text("Weekly wellness score",
+                  style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
+              SizedBox(height: 2),
+              Text(
+                !_scoreLoaded
+                    ? "Calculating..."
+                    : sc == null
+                        ? "Use the app for a day to see your score"
+                        : delta == null
+                            ? "Based on the last 7 days"
+                            : delta == 0
+                                ? "Same as last week"
+                                : delta > 0
+                                    ? "Up $delta from last week"
+                                    : "Down ${-delta} from last week",
+                style: TextStyle(color: _textSecondary, fontSize: 12),
+              ),
+            ]),
+          ),
+        ]),
+        if (sc != null) ...[
+          bar("Screen time", sc.screen),
+          bar("Focus sessions", sc.focus),
+          bar("Goal completion", sc.goals),
+        ],
+      ]),
+    );
+  }
+
+  Widget _buildRiskCard() {
+    final (pts, level, why) = _riskInfo();
+    final color = pts >= 60 ? Colors.redAccent : pts >= 30 ? Colors.orangeAccent : Colors.greenAccent;
+    return Container(
+      padding: EdgeInsets.all(_cardPadding),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(_cardBorderRadius),
+        border: Border.all(color: _cardBorder),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(color: color.withOpacity(0.15), borderRadius: BorderRadius.circular(10)),
+            child: Icon(Icons.warning_amber_rounded, color: color, size: 20),
+          ),
+          SizedBox(width: 12),
+          Expanded(
+            child: Text("Screen addiction risk: ${level.toLowerCase()}",
+                style: TextStyle(color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w600)),
+          ),
+        ]),
+        SizedBox(height: 12),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: LinearProgressIndicator(
+            value: pts / 100,
+            minHeight: 6,
+            backgroundColor: _cardBorder,
+            valueColor: AlwaysStoppedAnimation(color),
+          ),
+        ),
+        SizedBox(height: 10),
+        if (why.isEmpty)
+          Text("No risk signals today. Keep it up.", style: TextStyle(color: _textSecondary, fontSize: 12))
+        else
+          for (final w in why)
+            Padding(
+              padding: EdgeInsets.only(bottom: 3),
+              child: Text("• $w", style: TextStyle(color: _textSecondary, fontSize: 12, height: 1.4)),
+            ),
+      ]),
+    );
+  }
   String _sleepImpact = '—';
   String _windowLabel = '';
   List<_MidnightApp> _midnightApps = [];
@@ -112,6 +440,8 @@ class _SleepTimersTabState extends State<SleepTimersTab> {
     ThemeNotifier().isDarkTheme.addListener(_onThemeChanged);
     _loadMidnightUsage();
     _loadOverusedApps();
+    _loadWeeklyScore();
+    _loadSavedReport();
   }
 
   @override
@@ -232,6 +562,12 @@ Rules:
       while (!_isResponseComplete(text) && attempts < 2) {
         text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 190);
         attempts++;
+      }
+
+      // Retries exhausted and it's STILL a cut-off sentence — never show half a
+      // sentence to the user; fall back to the complete canned insight instead.
+      if (!_isResponseComplete(text)) {
+        throw 'AI response stayed incomplete after retries';
       }
 
       text = text.trim().replaceAll(RegExp(r'[•\-*\n"]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -362,6 +698,12 @@ Rules:
       while (!_isResponseComplete(text) && attempts < 2) {
         text = await AiService.generate(prompt, temperature: 0.3, maxTokens: 190);
         attempts++;
+      }
+
+      // Retries exhausted and it's STILL a cut-off sentence — never show half a
+      // sentence to the user; fall back to the complete canned insight instead.
+      if (!_isResponseComplete(text)) {
+        throw 'AI response stayed incomplete after retries';
       }
 
       text = text.trim().replaceAll(RegExp(r'[•\-*\n"]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -550,6 +892,10 @@ Rules:
                 ),
               ],
             ),
+          ),
+          _buildRefreshButton(
+            isLoading: _overusedLoading,
+            onPressed: _loadOverusedApps,
           ),
         ]),
         SizedBox(height: 16),
@@ -817,6 +1163,10 @@ Rules:
               ],
             ),
           ),
+          _buildRefreshButton(
+            isLoading: _midnightLoading,
+            onPressed: _loadMidnightUsage,
+          ),
         ]),
         SizedBox(height: 16),
         if (_midnightLoading)
@@ -973,18 +1323,40 @@ Rules:
     );
   }
 
+  /// Small per-card refresh button — each card reloads independently, never
+  /// on its own just from navigating to this tab (see _SleepTimersTabState).
+  Widget _buildRefreshButton({required bool isLoading, required VoidCallback onPressed}) {
+    return IconButton(
+      tooltip: "Refresh",
+      onPressed: isLoading ? null : onPressed,
+      icon: isLoading
+          ? SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: _accentCyan),
+            )
+          : Icon(Icons.refresh_rounded, size: 20, color: _accentCyan),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return RefreshIndicator(
       color: _accentCyan,
       backgroundColor: _bgLighter,
       onRefresh: () async {
-        await Future.wait([_loadMidnightUsage(), _loadOverusedApps()]);
+        await Future.wait([_loadMidnightUsage(), _loadOverusedApps(), _loadWeeklyScore()]);
       },
       child: SingleChildScrollView(
         physics: AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _buildScoreCard(),
+          SizedBox(height: 16),
+          _buildDailyReportCard(),
+          SizedBox(height: 16),
+          _buildRiskCard(),
+          SizedBox(height: 16),
           _buildMidnightCard(),
           SizedBox(height: 16),
           _buildOverusedAppsCard(),
