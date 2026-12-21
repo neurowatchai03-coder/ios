@@ -1,0 +1,51 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function me() { return request.auth.token.email.lower(); }
+    function isMe(email) { return signedIn() && me() == email; }
+
+    // Fields only the backend (Admin SDK bypasses rules) may change.
+    function protectedFields() {
+      return ['verified', 'migrated', 'migratedAt', 'password', 'otp', 'otpCreatedAt',
+              'resetCode', 'resetCodeTimestamp', 'email', 'registeredAt'];
+    }
+
+    // Profile. Signed-in users can read profiles (the app looks up other users'
+    // display names and "is registered" for sharing). No secrets are stored here.
+    match /users/{email} {
+      allow read: if signedIn();
+      allow create: if false;
+      allow update: if isMe(email)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedFields());
+      allow delete: if isMe(email);
+    }
+
+    // Reports: owner full access; a viewer only when the owner accepted the share.
+    function canViewReports(owner) {
+      let c = get(/databases/$(database)/documents/shares/$(me())/connections/$(owner)).data;
+      return c.get('incomingShareStatus', '') == 'accepted' || c.get('requestStatus', '') == 'accepted';
+    }
+    match /reports/{owner} {
+      allow write: if isMe(owner);
+      allow read: if isMe(owner) || (signedIn() && canViewReports(owner));
+      match /days/{day} {
+        allow write: if isMe(owner);
+        allow read: if isMe(owner) || (signedIn() && canViewReports(owner));
+      }
+    }
+
+    // Sharing: both parties may read/write the pair's connection docs
+    // (the app writes both sides in one batch).
+    match /shares/{owner}/connections/{other} {
+      allow read, write: if isMe(owner) || isMe(other);
+    }
+    match /shares/{owner} {
+      allow read, write: if isMe(owner);
+    }
+
+    // No OTP / reset collections are readable or writable from the app.
+    match /{document=**} { allow read, write: if false; }
+  }
+}

@@ -1,18 +1,28 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_tts/flutter_tts.dart';
-import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'login_screen.dart';
 import 'loved_ones_tab.dart';
-import 'ai_service.dart';
+import 'content_analysis_tab.dart' hide ProfileScreen;
+import 'app_timers_widgets.dart';
+import 'profile_screen.dart';
+import 'habits_screens.dart';
+import 'focus_screen.dart';
+import 'ai_assistant_screen.dart';
+import 'notification_insights_screen.dart';
+import 'permissions_screen.dart';
+import 'theme_manager.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 enum _StatusLevel { good, moderate, bad, neutral }
 
@@ -24,7 +34,7 @@ class _ChipData {
   final String statusText;
   final _StatusLevel level;
 
-  const _ChipData({
+  _ChipData({
     required this.icon,
     required this.iconColor,
     required this.iconBg,
@@ -38,7 +48,7 @@ class Dashboard extends StatefulWidget {
   final String userEmail;
   final String userName;
 
-  const Dashboard({
+  Dashboard({
     super.key,
     required this.userEmail,
     required this.userName,
@@ -59,7 +69,7 @@ class _StatCard {
   final int? previousVal;
   final bool deltaIsGoodWhenPositive;
 
-  const _StatCard({
+  _StatCard({
     required this.icon,
     required this.iconColor,
     required this.iconBg,
@@ -73,17 +83,32 @@ class _StatCard {
 }
 
 class _DashboardState extends State<Dashboard> {
-  static const _channel = MethodChannel('com.example.untitled5/usage');
+  // ── Theme-aware colors ──────────────────────────────────────────────────────
+  bool get _isDark => Theme.of(context).brightness == Brightness.dark;
+  Color get _bgDarkest => _isDark ? AppTheme.darkBgDarkest : AppTheme.lightBgDarkest;
+  Color get _bgLighter => _isDark ? AppTheme.darkBgLighter : AppTheme.lightBgLighter;
+  Color get _accentCyan => _isDark ? AppTheme.darkAccentCyan : AppTheme.lightAccentCyan;
+  Color get _textPrimary => _isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
+  Color get _textSecondary => _isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
+  Color get _cardBackground => _isDark ? AppTheme.darkCardBackground : AppTheme.lightCardBackground;
+  Color get _cardBorder => _isDark ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
+
+  static final MethodChannel _channel =
+  SafeChannel('com.example.untitled5/usage');
 
   bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
 
   int _currentIndex = 0;
+
+  Uint8List? _profileImage;
 
   final List<DateTime> _days = List.generate(
     30,
         (i) => DateTime.now().subtract(Duration(days: 29 - i)),
   );
   late DateTime _selectedDay = _days.last;
+
+  late int _weekStartIndex = _days.length - 7;
 
   final Set<String> _firebaseDaysWithData = {};
   final Set<String> _localDaysWithData    = {};
@@ -116,13 +141,28 @@ class _DashboardState extends State<Dashboard> {
 
   bool _othersExpanded = false;
 
+  // ── Weekly chart state ────────────────────────────────────────────────────
+  Map<String, int> _weeklyTotals = {};
+  bool _weeklyLoaded = false;
+  bool _refreshingBars = false;
+  Timer? _autoTimer;
+
+  // ── Notification State ────────────────────────────────────────────────────
+  StreamSubscription? _notifSub;
+  int _notificationCount = 0;
+  bool _showNotificationsView = false;
+  List<Map<String, dynamic>> _notificationsList = [];
+
   @override
   void initState() {
     super.initState();
     _subscribeDay(_selectedDay);
+    _listenForNotifications();
     if (_isAndroid) {
       Future.microtask(_loadLocalDaysWithData);
       Future.microtask(_checkFirebaseDaysWithData);
+      Future.microtask(() => _refreshWeeklyBars(resubscribe: false));
+      Future.microtask(_loadProfileImage);
     } else {
       setState(() {
         _localDaysChecked  = true;
@@ -130,13 +170,128 @@ class _DashboardState extends State<Dashboard> {
         _permissionGranted = true;
       });
       Future.microtask(_checkFirebaseDaysWithData);
+      Future.microtask(() => _refreshWeeklyBars(resubscribe: false));
     }
+    // Keep the bars fresh without user action.
+    _autoTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && !_refreshingBars) _loadWeeklyTotals();
+    });
   }
 
   @override
   void dispose() {
     _reportSub?.cancel();
+    _notifSub?.cancel();
+    _autoTimer?.cancel();
     super.dispose();
+  }
+
+  // ── Notifications Actions & Listeners ─────────────────────────────────────
+  void _listenForNotifications() {
+    _notifSub = FirebaseFirestore.instance
+        .collection("shares")
+        .doc(widget.userEmail)
+        .collection("connections")
+        .snapshots()
+        .listen((snap) {
+      int unreadCount = 0;
+      List<Map<String, dynamic>> notifs = [];
+
+      for (final doc in snap.docs) {
+        final data = doc.data();
+        final email = doc.id;
+
+        final incShare = data["incomingShareStatus"] as String?;
+        final incReq = data["incomingRequestStatus"] as String?;
+        final shareStatus = data["shareStatus"] as String?;
+        final reqStatus = data["requestStatus"] as String?;
+
+        if (incShare == "pending" && !(data["incShareDeleted"] ?? false)) {
+          final isNew = !(data["incShareRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Wants to share their report with you', 'isNew': isNew, 'type': 'incShare'});
+        }
+
+        if (incReq == "pending" && !(data["incReqDeleted"] ?? false)) {
+          final isNew = !(data["incReqRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Requested to view your report', 'isNew': isNew, 'type': 'incReq'});
+        }
+
+        if (shareStatus == "accepted" && !(data["shareAcceptedDeleted"] ?? false)) {
+          final isNew = !(data["shareAcceptedRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Accepted your share request', 'isNew': isNew, 'type': 'shareAccepted'});
+        }
+
+        if (reqStatus == "accepted" && !(data["reqAcceptedDeleted"] ?? false)) {
+          final isNew = !(data["reqAcceptedRead"] ?? false);
+          if (isNew) unreadCount++;
+          notifs.add({'email': email, 'msg': 'Accepted your request to view their report', 'isNew': isNew, 'type': 'reqAccepted'});
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _notificationCount = unreadCount;
+          _notificationsList = notifs;
+        });
+      }
+    });
+  }
+
+  Future<void> _markAsRead(String email, String type) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(email)
+          .set({"${type}Read": true}, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint("Error marking as read: $e");
+    }
+  }
+
+  Future<void> _deleteNotif(String email, String type) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(email)
+          .set({"${type}Deleted": true}, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint("Error deleting notification: $e");
+    }
+  }
+
+  Future<void> _markAllAsRead() async {
+    final batch = FirebaseFirestore.instance.batch();
+    for (final notif in _notificationsList) {
+      if (notif['isNew']) {
+        final docRef = FirebaseFirestore.instance
+            .collection("shares")
+            .doc(widget.userEmail)
+            .collection("connections")
+            .doc(notif['email']);
+        batch.set(docRef, {"${notif['type']}Read": true}, SetOptions(merge: true));
+      }
+    }
+    await batch.commit();
+  }
+
+  Future<void> _deleteAllNotifs() async {
+    final batch = FirebaseFirestore.instance.batch();
+    for (final notif in _notificationsList) {
+      final docRef = FirebaseFirestore.instance
+          .collection("shares")
+          .doc(widget.userEmail)
+          .collection("connections")
+          .doc(notif['email']);
+      batch.set(docRef, {"${notif['type']}Deleted": true}, SetOptions(merge: true));
+    }
+    await batch.commit();
   }
 
   // ── Android-only: local usage channel calls ───────────────────────────────
@@ -237,6 +392,8 @@ class _DashboardState extends State<Dashboard> {
         _focusTimeStatus   = json['focusTimeStatus'] as String?;
         _sleepImpactStatus = json['sleepImpactStatus'] as String?;
         _continuousUsage   = parsedCont;
+        final t = (json['totalMins'] as num?)?.toInt();
+        if (t != null) _weeklyTotals[_dateKey(day)] = t;
       } else {
         _reportLoaded = true;
       }
@@ -248,6 +405,26 @@ class _DashboardState extends State<Dashboard> {
     try {
       await _channel.invokeMethod('openUsageSettings');
     } catch (_) {}
+  }
+
+  // ── Profile Image Loading ──────────────────────────────────────────────────
+
+  Future<void> _loadProfileImage() async {
+    try {
+      if (widget.userEmail.isEmpty) return;
+
+      final directory = await getApplicationDocumentsDirectory();
+      final imageFile = File('${directory.path}/profile_image_${widget.userEmail.hashCode}.png');
+
+      if (await imageFile.exists()) {
+        final bytes = await imageFile.readAsBytes();
+        if (mounted) {
+          setState(() => _profileImage = bytes);
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading profile image: $e');
+    }
   }
 
   // ── Firebase ──────────────────────────────────────────────────────────────
@@ -285,6 +462,97 @@ class _DashboardState extends State<Dashboard> {
       }
     }
     await Future.wait(futures);
+  }
+
+  // ── Weekly totals ─────────────────────────────────────────────────────────
+
+  /// Cheap: reads the 7 visible days from Firestore and merges them in.
+  Future<void> _loadWeeklyTotals() async {
+    final Map<String, int> totals = {};
+    final futures = <Future>[];
+    for (final day in _visibleDays) {
+      final key = _dateKey(day);
+      final docRef = _isToday(day)
+          ? FirebaseFirestore.instance.collection("reports").doc(widget.userEmail)
+          : FirebaseFirestore.instance
+          .collection("reports")
+          .doc(widget.userEmail)
+          .collection("days")
+          .doc(key);
+      futures.add(docRef.get().then((snap) {
+        if (snap.exists) {
+          totals[key] = (snap.data()?['totalMins'] as num?)?.toInt() ?? 0;
+        }
+      }).catchError((_) {}));
+    }
+    await Future.wait(futures);
+
+    // Firestore's "today" doc is only as fresh as the last background upload
+    // (every 30s), so a plain merge here can overwrite a more current local
+    // total with a stale one. Recompute today live from the device so the
+    // weekly bar never regresses behind the header's number.
+    if (_isAndroid && _permissionGranted) {
+      final todayKey = _dateKey(DateTime.now());
+      try {
+        final raw = await _channel.invokeMethod<String>('getTodayUsage');
+        if (raw != null) {
+          final j = jsonDecode(raw) as Map<String, dynamic>;
+          totals[todayKey] = (j['totalMins'] as num?)?.toInt() ?? totals[todayKey] ?? 0;
+        }
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      setState(() {
+        _weeklyTotals = {..._weeklyTotals, ...totals};
+        _weeklyLoaded = true;
+      });
+    }
+  }
+
+  /// Full reload (used on start, week navigation and the refresh button):
+  /// Firestore first, then — on Android — recompute each visible day from the
+  /// device so bars are correct even when the cloud copy is missing/stale.
+  Future<void> _refreshWeeklyBars({bool resubscribe = true}) async {
+    if (_refreshingBars) return;
+    if (mounted) setState(() => _refreshingBars = true);
+    try {
+      await _loadWeeklyTotals();
+
+      if (_isAndroid && _permissionGranted) {
+        for (final day in _visibleDays) {
+          final key = _dateKey(day);
+          try {
+            final raw = _isToday(day)
+                ? await _channel.invokeMethod<String>('getTodayUsage')
+                : await _channel.invokeMethod<String>('getUsageForDate', {'dateKey': key});
+            if (raw != null && mounted) {
+              final j = jsonDecode(raw) as Map<String, dynamic>;
+              final t = (j['totalMins'] as num?)?.toInt() ?? 0;
+              setState(() => _weeklyTotals[key] = t);
+            }
+          } on PlatformException catch (e) {
+            if (e.code == 'PERMISSION_DENIED') {
+              if (mounted) setState(() => _permissionGranted = false);
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+      if (mounted) setState(() => _weeklyLoaded = true);
+      _checkFirebaseDaysWithData();
+      if (resubscribe && mounted) _subscribeDay(_selectedDay);
+    } finally {
+      if (mounted) setState(() => _refreshingBars = false);
+    }
+  }
+
+  int _minsFor(String key) {
+    if (key == _dateKey(_selectedDay) && _reportLoaded && !_isEmptyReport(_rawReport)) {
+      final live = _parseTotalMins();
+      if (live > 0) return live;
+    }
+    return _weeklyTotals[key] ?? 0;
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
@@ -330,11 +598,42 @@ class _DashboardState extends State<Dashboard> {
     return "${h}h ${m.toString().padLeft(2, '0')}m";
   }
 
+  _StatusLevel _dayStatusLevel(int mins) {
+    if (mins <= 0) return _StatusLevel.neutral;
+    if (mins <= 120) return _StatusLevel.good;
+    if (mins <= 240) return _StatusLevel.moderate;
+    return _StatusLevel.bad;
+  }
+
+  String _formatTimestamp(String timestamp) {
+    if (timestamp.isEmpty) return "";
+    if (timestamp.length >= 19) {
+      final extracted = timestamp.substring(0, 19);
+      final parts = extracted.split(':');
+      if (parts.length == 3) {
+        final seconds = parts[2].padLeft(2, '0');
+        return "${parts[0]}:${parts[1]}:$seconds";
+      }
+      return extracted;
+    }
+    return timestamp;
+  }
+
+  String _getInitials(String name) {
+    final parts = name.trim().split(RegExp(r'\s+'));
+    if (parts.isEmpty) return "";
+    if (parts.length == 1) {
+      return parts[0].length > 0 ? parts[0][0].toUpperCase() : "";
+    }
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+
   List<AppRow> _parseReport(String report, Map<String, dynamic> iconsMap) {
-    final rows       = <AppRow>[];
+    final rows = <AppRow>[];
     if (report.isEmpty) return rows;
-    final lines      = report.split('\n');
-    final durationRe = RegExp(r'(\d+h\s+\d+m|\d+m|\d+s)');
+    final lines = report.split('\n');
+    // duration is always the LAST token of the line (before "|package"): "1h 05m", "12m" or "45s"
+    final durationRe = RegExp(r'(\d+h\s+\d+m|\d+h|\d+m|\d+s)\s*$');
 
     for (final line in lines) {
       if (line.startsWith('─') ||
@@ -342,10 +641,10 @@ class _DashboardState extends State<Dashboard> {
           line.trim().isEmpty) continue;
 
       String parseLine = line;
-      String pkg       = '';
-      final pipeIdx    = line.lastIndexOf('|');
+      String pkg = '';
+      final pipeIdx = line.lastIndexOf('|');
       if (pipeIdx != -1) {
-        pkg       = line.substring(pipeIdx + 1).trim();
+        pkg = line.substring(pipeIdx + 1).trim();
         parseLine = line.substring(0, pipeIdx);
       }
 
@@ -353,7 +652,7 @@ class _DashboardState extends State<Dashboard> {
       if (dMatch == null) continue;
 
       final duration = dMatch.group(0)!.trim();
-      final appName  = parseLine.substring(0, dMatch.start).trim();
+      final appName = parseLine.substring(0, dMatch.start).trim();
       if (appName == 'TOTAL' || appName.isEmpty) continue;
 
       final hMatch = RegExp(r'(\d+)h').firstMatch(duration);
@@ -366,18 +665,24 @@ class _DashboardState extends State<Dashboard> {
 
       Uint8List? iconBytes;
       if (pkg.isNotEmpty) {
-        final b64 = iconsMap[pkg] as String? ?? '';
+        var b64 = iconsMap[pkg] as String? ?? '';
+        if (b64.isEmpty) {
+          final sanitizedKey = pkg.replaceAll('.', '_');
+          b64 = iconsMap[sanitizedKey] as String? ?? '';
+        }
         if (b64.isNotEmpty) {
-          try { iconBytes = base64Decode(b64); } catch (_) {}
+          try {
+            iconBytes = base64Decode(b64);
+          } catch (_) {}
         }
       }
 
       rows.add(AppRow(
         packageName: pkg,
-        appName:     appName,
-        duration:    duration,
-        durationMs:  durMs,
-        iconBytes:   iconBytes,
+        appName: appName,
+        duration: duration,
+        durationMs: durMs,
+        iconBytes: iconBytes,
       ));
     }
     return rows;
@@ -479,6 +784,8 @@ class _DashboardState extends State<Dashboard> {
           _sleepImpactStatus = data["sleepImpactStatus"] as String?;
           _continuousUsage   = parsedCont;
           _firebaseDaysWithData.add(_dateKey(day));
+          final t = (data["totalMins"] as num?)?.toInt();
+          if (t != null) _weeklyTotals[_dateKey(day)] = t;
         });
       }
     }, onError: (e) {
@@ -493,14 +800,62 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Future<void> _signOut() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _bgLighter,
+        title: Text(
+          "Sign Out?",
+          style: TextStyle(
+            color: _textPrimary,
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        content: Text(
+          "Are you sure you want to sign out? You'll need to log in again to access your dashboard.",
+          style: TextStyle(
+            color: _textSecondary,
+            fontSize: 14,
+            height: 1.5,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(
+              "Cancel",
+              style: TextStyle(
+                color: _accentCyan,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              "Sign Out",
+              style: TextStyle(
+                color: Colors.redAccent,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ) ?? false;
+
+    if (!confirmed) return;
+
     _reportSub?.cancel();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove("userEmail");
     await prefs.remove("userName");
     await prefs.setBool("loggedIn", false);
+    await FirebaseAuth.instance.signOut();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
+      MaterialPageRoute(builder: (_) => LoginScreen()),
     );
   }
 
@@ -508,13 +863,13 @@ class _DashboardState extends State<Dashboard> {
 
   List<_StatCard> _buildStatData() {
     final totalMins = _parseTotalMins();
-    final appCount  = _appRows.where((r) => r.durationMs >= 60000).length;
+    final appCount  = _appRows.where((r) => r.durationMs > 0).length;
     return [
       _StatCard(
         icon: Icons.smartphone_outlined,
-        iconColor: const Color(0xFF6C5CE7),
-        iconBg: const Color(0xFFEDE9FB),
-        cardBg: const Color(0xFFF5F3FF),
+        iconColor: _accentCyan,
+        iconBg: _accentCyan.withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "Screen Time",
         value: totalMins == 0 ? "—" : _fmtMins(totalMins),
         currentVal: totalMins,
@@ -523,9 +878,9 @@ class _DashboardState extends State<Dashboard> {
       ),
       _StatCard(
         icon: Icons.grid_view_rounded,
-        iconColor: const Color(0xFF0984E3),
-        iconBg: const Color(0xFFE3F2FF),
-        cardBg: const Color(0xFFF0F7FF),
+        iconColor: Color(0xFF6C5CE7),
+        iconBg: Color(0xFF6C5CE7).withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "App Usage",
         value: appCount == 0 ? "—" : "$appCount Apps",
         currentVal: appCount,
@@ -534,9 +889,9 @@ class _DashboardState extends State<Dashboard> {
       ),
       _StatCard(
         icon: Icons.track_changes_rounded,
-        iconColor: const Color(0xFF00B894),
-        iconBg: const Color(0xFFDFFAF4),
-        cardBg: const Color(0xFFF0FBF7),
+        iconColor: Colors.blue,
+        iconBg: Colors.blue.withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "Focus Time",
         value: _focusMinutes == null ? "—" : _fmtMins(_focusMinutes!),
         currentVal: _focusMinutes,
@@ -545,9 +900,9 @@ class _DashboardState extends State<Dashboard> {
       ),
       _StatCard(
         icon: Icons.bedtime_outlined,
-        iconColor: const Color(0xFFE17055),
-        iconBg: const Color(0xFFFEEDE9),
-        cardBg: const Color(0xFFFFF5F2),
+        iconColor: Colors.orangeAccent,
+        iconBg: Colors.orangeAccent.withOpacity(0.15),
+        cardBg: _cardBackground,
         label: "Pickups",
         value: _pickups == null ? "—" : "${_pickups!} Times",
         currentVal: _pickups,
@@ -565,19 +920,19 @@ class _DashboardState extends State<Dashboard> {
 
   Color _chipIconColor(_StatusLevel level) {
     switch (level) {
-      case _StatusLevel.good:     return const Color(0xFF4CAF50);
-      case _StatusLevel.moderate: return const Color(0xFFFFA726);
-      case _StatusLevel.bad:      return const Color(0xFFE53935);
+      case _StatusLevel.good:     return Colors.blue;
+      case _StatusLevel.moderate: return Colors.orangeAccent;
+      case _StatusLevel.bad:      return Colors.redAccent;
       case _StatusLevel.neutral:  return Colors.grey;
     }
   }
 
   Color _chipIconBg(_StatusLevel level) {
     switch (level) {
-      case _StatusLevel.good:     return const Color(0xFFE8F5E9);
-      case _StatusLevel.moderate: return const Color(0xFFFFF3E0);
-      case _StatusLevel.bad:      return const Color(0xFFFFEBEE);
-      case _StatusLevel.neutral:  return const Color(0xFFF5F5F5);
+      case _StatusLevel.good:     return Colors.blue.withOpacity(0.15);
+      case _StatusLevel.moderate: return Colors.orangeAccent.withOpacity(0.15);
+      case _StatusLevel.bad:      return Colors.redAccent.withOpacity(0.15);
+      case _StatusLevel.neutral:  return Colors.grey.withOpacity(0.15);
     }
   }
 
@@ -632,16 +987,16 @@ class _DashboardState extends State<Dashboard> {
           padding: EdgeInsets.only(
               right: entry.key < chips.length - 1 ? 6.0 : 0),
           child: Container(
-            padding: const EdgeInsets.all(13),
+            padding: EdgeInsets.all(13),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: _cardBackground,
               borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: const Color(0xFFEEEEEE)),
+              border: Border.all(color: _cardBorder),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.05),
+                  color: Colors.black.withOpacity(0.2),
                   blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  offset: Offset(0, 3),
                 )
               ],
             ),
@@ -658,15 +1013,15 @@ class _DashboardState extends State<Dashboard> {
                   child: Icon(entry.value.icon,
                       color: entry.value.iconColor, size: 20),
                 ),
-                const SizedBox(height: 10),
+                SizedBox(height: 10),
                 Text(entry.value.label,
-                    style: const TextStyle(
-                        color: Colors.grey,
+                    style: TextStyle(
+                        color: _textSecondary,
                         fontSize: 11,
                         fontWeight: FontWeight.w500),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 4),
+                SizedBox(height: 4),
                 Text(entry.value.statusText,
                     style: TextStyle(
                       color: _chipIconColor(entry.value.level),
@@ -688,22 +1043,22 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _buildIosBanner() {
     return Container(
-      margin: const EdgeInsets.only(bottom: 14),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      margin: EdgeInsets.only(bottom: 14),
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: const Color(0xFFE3F2FD),
+        color: _accentCyan.withOpacity(0.1),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF1E88E5).withOpacity(0.4)),
+        border: Border.all(color: _accentCyan.withOpacity(0.4)),
       ),
-      child: const Row(children: [
-        Icon(Icons.info_outline_rounded, color: Color(0xFF1E88E5), size: 18),
+      child: Row(children: [
+        Icon(Icons.info_outline_rounded, color: _accentCyan, size: 18),
         SizedBox(width: 10),
         Expanded(
           child: Text(
             "Screen time tracking is available on Android only. "
                 "Cloud-synced reports from your Android device will appear here.",
             style: TextStyle(
-                color: Color(0xFF1E88E5),
+                color: _accentCyan,
                 fontSize: 12,
                 fontWeight: FontWeight.w500),
           ),
@@ -716,64 +1071,64 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _buildPermissionCard() {
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFF8E1),
+        color: Color(0xFF1F1A0A),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFFFB300)),
+        border: Border.all(color: Colors.orangeAccent.withOpacity(0.5)),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           Container(
             width: 40, height: 40,
             decoration: BoxDecoration(
-              color: const Color(0xFFFFB300).withOpacity(0.15),
+              color: Colors.orangeAccent.withOpacity(0.15),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(Icons.lock_clock_rounded,
-                color: Color(0xFFFFB300), size: 22),
+            child: Icon(Icons.lock_clock_rounded,
+                color: Colors.orangeAccent, size: 22),
           ),
-          const SizedBox(width: 12),
-          const Expanded(
+          SizedBox(width: 12),
+          Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text("Usage Access Required",
                       style: TextStyle(
-                          color: Colors.black,
+                          color: _textPrimary,
                           fontSize: 14,
                           fontWeight: FontWeight.w700)),
                   SizedBox(height: 2),
                   Text("Grant permission to see your app usage",
-                      style: TextStyle(color: Colors.black54, fontSize: 12)),
+                      style: TextStyle(color: _textSecondary, fontSize: 12)),
                 ]),
           ),
         ]),
-        const SizedBox(height: 14),
-        const Text(
+        SizedBox(height: 14),
+        Text(
           "To show your screen time and app usage report, this app needs "
               "Usage Access permission.\n\nGo to Settings → Apps → Special App "
               "Access → Usage Access and enable it for this app.",
-          style: TextStyle(color: Colors.black87, fontSize: 12, height: 1.6),
+          style: TextStyle(color: _textPrimary, fontSize: 12, height: 1.6),
         ),
-        const SizedBox(height: 16),
+        SizedBox(height: 16),
         SizedBox(
           width: double.infinity,
           height: 46,
           child: ElevatedButton.icon(
             onPressed: _openUsageSettings,
-            icon: const Icon(Icons.settings_rounded, size: 18),
-            label: const Text("Open Usage Access Settings",
+            icon: Icon(Icons.settings_rounded, size: 18),
+            label: Text("Open Usage Access Settings",
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
             style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFFFB300),
-              foregroundColor: Colors.white,
+              backgroundColor: Colors.orangeAccent,
+              foregroundColor: _bgDarkest,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12)),
               elevation: 0,
             ),
           ),
         ),
-        const SizedBox(height: 10),
+        SizedBox(height: 10),
         SizedBox(
           width: double.infinity,
           height: 40,
@@ -787,13 +1142,20 @@ class _DashboardState extends State<Dashboard> {
               await _loadLocalDaysWithData();
               if (_permissionGranted) {
                 await _fetchLocalUsageForDay(_selectedDay);
+                _refreshWeeklyBars(resubscribe: false);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text("Permission granted! Loading your data…"),
+                    duration: Duration(seconds: 2),
+                  ),
+                );
               }
             },
-            icon: const Icon(Icons.refresh_rounded, size: 16),
-            label: const Text("I've granted it — refresh",
+            icon: Icon(Icons.refresh_rounded, size: 16),
+            label: Text("I've granted it — refresh",
                 style: TextStyle(fontSize: 12)),
             style: TextButton.styleFrom(
-                foregroundColor: const Color(0xFFFFB300)),
+                foregroundColor: Colors.orangeAccent),
           ),
         ),
       ]),
@@ -801,25 +1163,25 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _buildLocalDataBanner() => Container(
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+    margin: EdgeInsets.only(bottom: 14),
+    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
     decoration: BoxDecoration(
-      color: const Color(0xFFE3F2FD),
+      color: _accentCyan.withOpacity(0.1),
       borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: const Color(0xFF1E88E5).withOpacity(0.4)),
+      border: Border.all(color: _accentCyan.withOpacity(0.4)),
     ),
-    child: const Row(children: [
+    child: Row(children: [
       SizedBox(
         width: 14, height: 14,
         child: CircularProgressIndicator(
-            color: Color(0xFF1E88E5), strokeWidth: 2),
+            color: _accentCyan, strokeWidth: 2),
       ),
       SizedBox(width: 10),
       Expanded(
         child: Text(
           "Showing live on-device data — syncing to cloud…",
           style: TextStyle(
-              color: Color(0xFF1E88E5),
+              color: _accentCyan,
               fontSize: 12,
               fontWeight: FontWeight.w500),
         ),
@@ -828,21 +1190,21 @@ class _DashboardState extends State<Dashboard> {
   );
 
   Widget _buildLocalPastBanner() => Container(
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+    margin: EdgeInsets.only(bottom: 14),
+    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
     decoration: BoxDecoration(
-      color: const Color(0xFFF3E5F5),
+      color: Color(0xFF6C5CE7).withOpacity(0.1),
       borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: const Color(0xFF9C27B0).withOpacity(0.4)),
+      border: Border.all(color: Color(0xFF6C5CE7).withOpacity(0.4)),
     ),
-    child: const Row(children: [
-      Icon(Icons.phone_android_rounded, color: Color(0xFF9C27B0), size: 16),
+    child: Row(children: [
+      Icon(Icons.phone_android_rounded, color: Color(0xFF6C5CE7), size: 16),
       SizedBox(width: 10),
       Expanded(
         child: Text(
           "Showing on-device history — not yet synced to cloud",
           style: TextStyle(
-              color: Color(0xFF9C27B0),
+              color: Color(0xFF6C5CE7),
               fontSize: 12,
               fontWeight: FontWeight.w500),
         ),
@@ -850,188 +1212,359 @@ class _DashboardState extends State<Dashboard> {
     ]),
   );
 
-  // ── AI analysis ───────────────────────────────────────────────────────────
+  // ── Date card (month nav + day strip + low/med/high legend) ─────────────
 
-  Widget _buildAiAnalysis() {
-    if (!_reportLoaded) return const SizedBox.shrink();
-    final overused = _continuousUsage.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
+  Widget _legendDot(Color color, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
         Container(
-          width: 36, height: 36,
-          decoration: BoxDecoration(
-            color: const Color(0xFFF3E5F5),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: const Icon(Icons.auto_awesome_rounded,
-              color: Color(0xFF9C27B0), size: 20),
+          width: 8, height: 8,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
         ),
-        const SizedBox(width: 12),
-        const Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("AI Analysis",
-                    style: TextStyle(
-                        color: Colors.black,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700)),
-                Text("Insights based on your usage patterns",
-                    style: TextStyle(color: Colors.grey, fontSize: 12)),
-              ]),
-        ),
-      ]),
-      const SizedBox(height: 14),
-      if (overused.isEmpty)
-        _aiInfoCard(
-          icon: Icons.check_circle_outline_rounded,
-          iconColor: const Color(0xFF4CAF50),
-          iconBg: const Color(0xFFE8F5E9),
-          title: "Great balance today!",
-          body: "No app was used continuously for more than 40 minutes. "
-              "Balanced usage helps your focus and sleep quality.",
-        )
-      else
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: const Color(0xFFFFCDD2)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.04),
-                blurRadius: 10,
-                offset: const Offset(0, 3),
-              )
-            ],
-          ),
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Container(
-                    width: 38, height: 38,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFFCDD2),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.warning_amber_rounded,
-                        color: Color(0xFFD32F2F), size: 20),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            "${overused.length} app${overused.length > 1 ? 's' : ''} "
-                                "detected with extended continuous use",
-                            style: const TextStyle(
-                                color: Colors.black,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700),
-                          ),
-                          const SizedBox(height: 4),
-                          const Text(
-                            "Apps used 40–60 min continuously are flagged as High Usage. "
-                                "Apps used 60+ min without a break are Way Over Used. "
-                                "Try the 20-20-20 rule: every 20 min, look 20 ft away for 20 sec.",
-                            style: TextStyle(
-                                color: Colors.grey, fontSize: 12, height: 1.5),
-                          ),
-                        ]),
-                  ),
-                ]),
-                const SizedBox(height: 14),
-                GestureDetector(
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => _FullInsightPage(
-                        overused:          overused,
-                        appRows:           _appRows,
-                        iconsMap:          _iconsMap,
-                        totalMins:         _parseTotalMins(),
-                        focusMinutes:      _focusMinutes,
-                        pickups:           _pickups,
-                        screenTimeStatus:  _screenTimeStatus,
-                        sleepImpactStatus: _sleepImpactStatus,
-                      ),
-                    ),
-                  ),
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                        vertical: 12, horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF48249A),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text("View Full Insight",
-                              style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700)),
-                          SizedBox(width: 8),
-                          Icon(Icons.arrow_forward_rounded,
-                              color: Colors.white, size: 16),
-                        ]),
-                  ),
-                ),
-              ]),
-        ),
-    ]);
+        SizedBox(width: 6),
+        Text(label,
+            style: TextStyle(
+                color: _textSecondary,
+                fontSize: 11,
+                fontWeight: FontWeight.w500)),
+      ],
+    );
   }
 
-  Widget _aiInfoCard({
-    required IconData icon,
-    required Color iconColor,
-    required Color iconBg,
-    required String title,
-    required String body,
-  }) {
+  Widget _buildDateCard() {
+    final visible = _visibleDays;
+    final canGoBack = _weekStartIndex > 0;
+    final canGoForward = _weekStartIndex < _days.length - 7;
+
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: iconBg),
+        color: _cardBackground,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _cardBorder),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.04),
+            color: Colors.black.withOpacity(0.2),
             blurRadius: 10,
-            offset: const Offset(0, 3),
-          )
+            offset: Offset(0, 3),
+          ),
         ],
       ),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Container(
-          width: 38, height: 38,
-          decoration: BoxDecoration(
-              color: iconBg, borderRadius: BorderRadius.circular(10)),
-          child: Icon(icon, color: iconColor, size: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                _monthYearLabel(visible.last),
+                style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2),
+              ),
+              Row(
+                children: [
+                  GestureDetector(
+                    onTap: canGoBack
+                        ? () {
+                      setState(() {
+                        _weekStartIndex =
+                            (_weekStartIndex - 7).clamp(0, _days.length - 7);
+                      });
+                      _refreshWeeklyBars(resubscribe: false);
+                    }
+                        : null,
+                    child: Icon(Icons.chevron_left_rounded,
+                        color: canGoBack
+                            ? _textSecondary
+                            : _textSecondary.withOpacity(0.25),
+                        size: 22),
+                  ),
+                  SizedBox(width: 14),
+                  GestureDetector(
+                    onTap: canGoForward
+                        ? () {
+                      setState(() {
+                        _weekStartIndex =
+                            (_weekStartIndex + 7).clamp(0, _days.length - 7);
+                      });
+                      _refreshWeeklyBars(resubscribe: false);
+                    }
+                        : null,
+                    child: Icon(Icons.chevron_right_rounded,
+                        color: canGoForward
+                            ? _textSecondary
+                            : _textSecondary.withOpacity(0.25),
+                        size: 22),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: visible.map((day) {
+              final selected = _dateKey(day) == _dateKey(_selectedDay);
+              final key = _dateKey(day);
+              final hasVal = selected || _weeklyTotals[key] != null;
+              final mins = hasVal ? _minsFor(key) : null;
+              final level =
+              mins == null ? _StatusLevel.neutral : _dayStatusLevel(mins);
+              final indicatorColor = level == _StatusLevel.neutral
+                  ? _cardBorder
+                  : _chipIconColor(level);
+
+              return Expanded(
+                child: GestureDetector(
+                  onTap: () {
+                    if (!selected) _subscribeDay(day);
+                  },
+                  behavior: HitTestBehavior.opaque,
+                  child: Column(
+                    children: [
+                      Text(_shortDay(day),
+                          style: TextStyle(
+                              fontSize: 11,
+                              color: selected ? _accentCyan : _textSecondary,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500)),
+                      SizedBox(height: 8),
+                      AnimatedContainer(
+                        duration: Duration(milliseconds: 200),
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: selected ? _accentCyan : Colors.transparent,
+                          boxShadow: selected
+                              ? [
+                            BoxShadow(
+                              color: _accentCyan.withOpacity(0.4),
+                              blurRadius: 10,
+                              offset: Offset(0, 2),
+                            )
+                          ]
+                              : null,
+                        ),
+                        child: Center(
+                          child: Text(
+                            day.day.toString(),
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: selected ? _bgDarkest : _textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      Container(
+                        width: 20,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: indicatorColor,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              _legendDot(Colors.blue, "Low"),
+              SizedBox(width: 16),
+              _legendDot(Colors.orangeAccent, "Medium"),
+              SizedBox(width: 16),
+              _legendDot(Colors.redAccent, "High"),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ── Weekly chart ──────────────────────────────────────────────────────────
+
+  Widget _buildRefreshButton() {
+    return GestureDetector(
+      onTap: _refreshingBars ? null : () => _refreshWeeklyBars(),
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: _accentCyan.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: _accentCyan.withOpacity(0.3)),
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title,
-                    style: const TextStyle(
-                        color: Colors.black,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700)),
-                const SizedBox(height: 4),
-                Text(body,
-                    style: const TextStyle(
-                        color: Colors.grey, fontSize: 12, height: 1.5)),
-              ]),
+        child: Center(
+          child: _refreshingBars
+              ? SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(color: _accentCyan, strokeWidth: 2),
+          )
+              : Icon(Icons.refresh_rounded, color: _accentCyan, size: 20),
         ),
-      ]),
+      ),
+    );
+  }
+
+  Widget _buildWeeklyChart() {
+    final visible = _visibleDays;
+    final selectedKey = _dateKey(_selectedDay);
+    final selectedMins = _minsFor(selectedKey);
+
+    // Compare with the previous calendar day (when we have it).
+    final prevKey = _dateKey(_selectedDay.subtract(Duration(days: 1)));
+    final prevMins = _weeklyTotals[prevKey];
+    String? deltaText;
+    Color deltaColor = _textSecondary;
+    IconData deltaIcon = Icons.remove_rounded;
+    if (prevMins != null && prevMins > 0 && selectedMins > 0) {
+      final diffPct = (((selectedMins - prevMins) / prevMins) * 100).round();
+      final isLess = diffPct < 0;
+      deltaColor = isLess ? Colors.blue : Colors.redAccent;
+      deltaIcon = isLess ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded;
+      deltaText = "${diffPct.abs()}% ${isLess ? 'less' : 'more'} than yesterday";
+    }
+
+    int maxMins = 0;
+    for (final d in visible) {
+      final v = _minsFor(_dateKey(d));
+      if (v > maxMins) maxMins = v;
+    }
+    final chartMax = maxMins <= 0 ? 60 : maxMins;
+
+    return Container(
+      padding: EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _cardBackground,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _cardBorder),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withOpacity(0.2), blurRadius: 12, offset: Offset(0, 4)),
+        ],
+      ),
+      child: Stack(
+        children: [
+          !_weeklyLoaded
+              ? SizedBox(
+            height: 180,
+            child: Center(child: CircularProgressIndicator(color: _accentCyan, strokeWidth: 2)),
+          )
+              : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: EdgeInsets.only(right: 44),
+                child: Text(
+                  _isToday(_selectedDay)
+                      ? "Total time on screen today"
+                      : "Total screen time — ${_dayLabel(_selectedDay)}",
+                  style: TextStyle(
+                      color: _textSecondary, fontSize: 12, fontWeight: FontWeight.w500),
+                ),
+              ),
+              SizedBox(height: 6),
+              Text(
+                selectedMins == 0 ? "—" : _fmtMins(selectedMins),
+                style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 28,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.6),
+              ),
+              if (deltaText != null) ...[
+                SizedBox(height: 4),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(deltaIcon, color: deltaColor, size: 13),
+                  SizedBox(width: 3),
+                  Text(deltaText,
+                      style: TextStyle(
+                          color: deltaColor, fontSize: 12, fontWeight: FontWeight.w700)),
+                ]),
+              ],
+              SizedBox(height: 20),
+              SizedBox(
+                height: 150,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: visible.map((day) {
+                    final key = _dateKey(day);
+                    final mins = _minsFor(key);
+                    final isSelected = key == selectedKey;
+                    final heightFrac =
+                    chartMax == 0 ? 0.0 : (mins / chartMax).clamp(0.0, 1.0);
+
+                    return GestureDetector(
+                      onTap: () => _subscribeDay(day),
+                      behavior: HitTestBehavior.opaque,
+                      child: SizedBox(
+                        width: 38,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Text(
+                              mins > 0 ? _fmtMins(mins) : "",
+                              style: TextStyle(
+                                color: isSelected ? _accentCyan : _textSecondary,
+                                fontSize: 9,
+                                fontWeight:
+                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                              ),
+                            ),
+                            SizedBox(height: 6),
+                            AnimatedContainer(
+                              duration: Duration(milliseconds: 300),
+                              height: (heightFrac * 96).clamp(4.0, 96.0),
+                              width: 22,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: isSelected
+                                      ? [_accentCyan, _accentCyan.withOpacity(0.55)]
+                                      : [
+                                    _accentCyan.withOpacity(0.45),
+                                    _accentCyan.withOpacity(0.15),
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                            ),
+                            SizedBox(height: 8),
+                            Text(_shortDay(day),
+                                style: TextStyle(
+                                    color: isSelected ? _accentCyan : _textSecondary,
+                                    fontSize: 10,
+                                    fontWeight: isSelected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500)),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
+          ),
+          // Refresh button — top right of the bar-chart card
+          Positioned(top: 0, right: 0, child: _buildRefreshButton()),
+        ],
+      ),
     );
   }
 
@@ -1044,35 +1577,49 @@ class _DashboardState extends State<Dashboard> {
         _isToday(_selectedDay)
             ? "Today's Device Usage Overview"
             : "${_dayLabel(_selectedDay)}'s Overview",
-        style: const TextStyle(
-            color: Colors.black,
+        style: TextStyle(
+            color: _textPrimary,
             fontSize: 16,
             fontWeight: FontWeight.w700),
       ),
-      const SizedBox(height: 4),
+      SizedBox(height: 4),
       Text(
         _isToday(_selectedDay)
             ? "See how you've used your phone today"
             : "Usage summary for ${_dayLabel(_selectedDay)}",
-        style: const TextStyle(color: Colors.grey, fontSize: 13),
+        style: TextStyle(color: _textSecondary, fontSize: 13),
       ),
-      const SizedBox(height: 16),
-      IntrinsicHeight(
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: cards.asMap().entries.map((entry) => Expanded(
-            child: Padding(
-              padding: EdgeInsets.only(
-                  right: entry.key < cards.length - 1 ? 8.0 : 0),
-              child: _statCardTile(entry.value),
+      SizedBox(height: 16),
+
+      Column(
+        children: [
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: _statCardTile(cards[0])),
+                SizedBox(width: 12),
+                Expanded(child: _statCardTile(cards[1])),
+              ],
             ),
-          )).toList(),
-        ),
+          ),
+          SizedBox(height: 12),
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: _statCardTile(cards[2])),
+                SizedBox(width: 12),
+                Expanded(child: _statCardTile(cards[3])),
+              ],
+            ),
+          ),
+        ],
       ),
     ]);
   }
 
-  // ── Stat card tile — matches screenshot design ────────────────────────────
+  // ── Stat card tile ────────────────────────────────────────────────────────
 
   Widget _statCardTile(_StatCard card) {
     Widget? deltaWidget;
@@ -1084,93 +1631,105 @@ class _DashboardState extends State<Dashboard> {
       final pct        = ((diff / card.previousVal!) * 100).round().abs();
       final isPositive = diff > 0;
       final isGood     = card.deltaIsGoodWhenPositive ? isPositive : !isPositive;
-      final color      = isGood
-          ? const Color(0xFF00B894)
-          : const Color(0xFFE17055);
+      final color      = isGood ? Colors.blue : Colors.redAccent;
       final arrow      = isPositive ? "↑" : "↓";
 
-      // App Usage shows raw diff, others show percentage
+      // Compared day = the day BEFORE the selected one.
+      final prevLabel = _isToday(_selectedDay)
+          ? "yesterday"
+          : _dayLabel(_selectedDay.subtract(Duration(days: 1)));
+
       final deltaLabel = card.label == "App Usage"
-          ? "$arrow ${diff.abs()} vs yesterday"
-          : "$arrow $pct% vs yesterday";
+          ? "$arrow ${diff.abs()} vs $prevLabel"
+          : "$arrow $pct% vs $prevLabel";
 
       deltaWidget = Text(
         deltaLabel,
         style: TextStyle(
             color: color,
-            fontSize: 11,
+            fontSize: 9,
             fontWeight: FontWeight.w600),
-        softWrap: true,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
       );
     } else if (!_reportLoaded) {
       deltaWidget = Container(
-        height: 9,
-        width: 40,
+        height: 8,
+        width: 30,
         decoration: BoxDecoration(
-          color: Colors.grey.withOpacity(0.15),
+          color: Colors.white.withOpacity(0.1),
           borderRadius: BorderRadius.circular(4),
         ),
       );
     }
 
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 12),
       decoration: BoxDecoration(
-        // Tinted pastel background matching screenshot
         color: card.cardBg,
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _cardBorder),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.15),
+            blurRadius: 8,
+            offset: Offset(0, 4),
+          )
+        ],
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        // max so all cards fill IntrinsicHeight evenly
-        mainAxisSize: MainAxisSize.max,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          // Icon on white circle
           Container(
-            width: 40, height: 40,
+            width: 34,
+            height: 34,
             decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
+              color: card.iconBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: card.iconColor.withOpacity(0.3)),
             ),
-            child: Icon(card.icon, color: card.iconColor, size: 22),
+            child: Icon(card.icon, color: card.iconColor, size: 16),
           ),
 
-          const SizedBox(height: 14),
+          SizedBox(width: 10),
 
-          // Label
-          Text(
-            card.label,
-            style: const TextStyle(
-                color: Colors.black54,
-                fontSize: 11,
-                fontWeight: FontWeight.w500),
-            maxLines: 2,
-            softWrap: true,
-          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  card.label,
+                  style: TextStyle(
+                      color: _textSecondary,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w500,
+                      height: 1.1),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
 
-          const SizedBox(height: 4),
+                SizedBox(height: 2),
 
-          // Value — large bold
-          Text(
-            !_reportLoaded ? "—" : card.value,
-            style: const TextStyle(
-              color: Color(0xFF1A1A2E),
-              fontSize: 16,
-              fontWeight: FontWeight.w800,
-              letterSpacing: -0.5,
+                Text(
+                  !_reportLoaded ? "—" : card.value,
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+
+                if (deltaWidget != null) ...[
+                  SizedBox(height: 4),
+                  deltaWidget,
+                ],
+              ],
             ),
-            maxLines: 2,
-            softWrap: true,
           ),
-
-          // Spacer pushes delta to bottom so all cards align
-          const Spacer(),
-
-          // Delta chip
-          if (deltaWidget != null) ...[
-            const SizedBox(height: 6),
-            deltaWidget,
-          ],
         ],
       ),
     );
@@ -1190,39 +1749,63 @@ class _DashboardState extends State<Dashboard> {
       icon = Container(
         width: 36, height: 36,
         decoration: BoxDecoration(
-          color: const Color(0xFF2A2A2A),
+          color: _bgLighter,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: const Icon(Icons.android_rounded,
-            color: Colors.grey, size: 20),
+        child: Icon(Icons.android_rounded,
+            color: _textSecondary, size: 20),
       );
     }
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(children: [
-        icon,
-        const SizedBox(width: 12),
-        Expanded(
-          child: Text(row.appName,
-              style: const TextStyle(
-                  color: Color(0xFF1B1A1A),
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500),
-              overflow: TextOverflow.ellipsis),
-        ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xFF48249A).withOpacity(0.08),
-            borderRadius: BorderRadius.circular(20),
+    return GestureDetector(
+      onTap: () => _showAppUsageTimeline(row),
+      behavior: HitTestBehavior.opaque,
+      child: Padding(
+        padding: EdgeInsets.symmetric(vertical: 6),
+        child: Row(children: [
+          icon,
+          SizedBox(width: 12),
+          Expanded(
+            child: Text(row.appName,
+                style: TextStyle(
+                    color: _textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500),
+                overflow: TextOverflow.ellipsis),
           ),
-          child: Text(row.duration,
-              style: const TextStyle(
-                  color: Color(0xFF48249A),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600)),
-        ),
-      ]),
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: _accentCyan.withOpacity(0.1),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: _accentCyan.withOpacity(0.3)),
+            ),
+            child: Text(row.duration,
+                style: TextStyle(
+                    color: _accentCyan,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600)),
+          ),
+          SizedBox(width: 8),
+          Icon(Icons.keyboard_arrow_down_rounded, color: _textSecondary, size: 20),
+        ]),
+      ),
+    );
+  }
+
+  // ── Show app usage timeline modal ──────────────────────────────────────────
+
+  void _showAppUsageTimeline(AppRow row) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: _bgDarkest,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => _AppUsageTimelineSheet(
+        row: row,
+        selectedDay: _selectedDay,
+        dayLabel: _dayLabel(_selectedDay),
+      ),
     );
   }
 
@@ -1233,10 +1816,12 @@ class _DashboardState extends State<Dashboard> {
   // ── Report card ───────────────────────────────────────────────────────────
 
   Widget _reportCard() {
-    final mainRows   = _appRows.where((r) => r.durationMs >= 60000).toList();
-    final othersRows = _appRows
-        .where((r) => r.durationMs > 0 && r.durationMs < 60000)
-        .toList();
+    // Top 5 always visible. EVERYTHING else (including apps used < 1 min)
+    // lives under "View All".
+    final allRows       = _appRows.where((r) => r.durationMs > 0).toList();
+    final topFiveRows   = allRows.take(5).toList();
+    final remainingRows = allRows.length > 5 ? allRows.sublist(5) : <AppRow>[];
+
     String total = "";
     for (final line in _rawReport.split('\n')) {
       if (line.trim().startsWith('TOTAL')) {
@@ -1245,62 +1830,61 @@ class _DashboardState extends State<Dashboard> {
         break;
       }
     }
+
     final title   = "${widget.userName} — ${_dayLabel(_selectedDay)}'s Usage";
     final isEmpty = _appRows.isEmpty && _isEmptyReport(_rawReport);
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFFF9F7FF),
+        color: _cardBackground,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF916DEF)),
+        border: Border.all(color: _cardBorder),
       ),
       child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(children: [
-              const Icon(Icons.bar_chart_rounded,
-                  color: Color(0xFF4CAF50), size: 18),
-              const SizedBox(width: 8),
+              Icon(Icons.bar_chart_rounded,
+                  color: _accentCyan, size: 18),
+              SizedBox(width: 8),
               Expanded(
                 child: Text(title,
-                    style: const TextStyle(
-                        color: Colors.black,
+                    style: TextStyle(
+                        color: _textPrimary,
                         fontSize: 15,
                         fontWeight: FontWeight.w600),
                     overflow: TextOverflow.ellipsis),
               ),
               if (_myLastUpdated.isNotEmpty)
                 Text(
-                  _myLastUpdated.length > 19
-                      ? _myLastUpdated.substring(0, 19)
-                      : _myLastUpdated,
-                  style: const TextStyle(color: Colors.black, fontSize: 10),
+                  _formatTimestamp(_myLastUpdated),
+                  style: TextStyle(color: _textSecondary, fontSize: 10),
                 ),
             ]),
-            const Divider(color: Color(0xFFDDDDDD), height: 20),
+            Divider(color: _cardBorder, height: 20),
             if (isEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
+                padding: EdgeInsets.symmetric(vertical: 16),
                 child: Center(
                   child: Column(children: [
                     Container(
                       width: 56, height: 56,
-                      decoration: const BoxDecoration(
-                          color: Color(0xFFEDE9FB),
+                      decoration: BoxDecoration(
+                          color: _accentCyan.withOpacity(0.1),
                           shape: BoxShape.circle),
-                      child: const Icon(Icons.smartphone_rounded,
-                          color: Color(0xFF48249A), size: 28),
+                      child: Icon(Icons.smartphone_rounded,
+                          color: _accentCyan, size: 28),
                     ),
-                    const SizedBox(height: 12),
-                    const Text("No usage recorded this day",
+                    SizedBox(height: 12),
+                    Text("No usage recorded this day",
                         style: TextStyle(
-                            color: Colors.black,
+                            color: _textPrimary,
                             fontSize: 14,
                             fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
+                    SizedBox(height: 6),
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: EdgeInsets.symmetric(horizontal: 16),
                       child: Text(
                         _isAndroid
                             ? "The device was either not used or the tracker "
@@ -1308,8 +1892,8 @@ class _DashboardState extends State<Dashboard> {
                             : "No usage data synced from your Android device "
                             "for this day.",
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: Colors.grey,
+                        style: TextStyle(
+                            color: _textSecondary,
                             fontSize: 12,
                             height: 1.5),
                       ),
@@ -1317,332 +1901,569 @@ class _DashboardState extends State<Dashboard> {
                   ]),
                 ),
               )
-            else if (mainRows.isEmpty &&
-                othersRows.isEmpty &&
+            else if (topFiveRows.isEmpty &&
+                remainingRows.isEmpty &&
                 _rawReport.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
+                padding: EdgeInsets.symmetric(vertical: 8),
                 child: Text(_rawReport,
-                    style: const TextStyle(
-                        color: Color(0xFF1B1A1A),
+                    style: TextStyle(
+                        color: _textPrimary,
                         fontSize: 13,
                         height: 1.6,
                         fontFamily: "monospace")),
               )
             else ...[
-                if (mainRows.isEmpty)
-                  const Padding(
+                if (topFiveRows.isEmpty)
+                  Padding(
                     padding: EdgeInsets.symmetric(vertical: 6),
                     child: Text(
-                      "No apps used for 1+ minute yet today.",
-                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                      "No apps used yet today.",
+                      style: TextStyle(color: _textSecondary, fontSize: 12),
                     ),
                   )
                 else
-                  ...mainRows.map(_appRowTile),
+                  ...topFiveRows.map(_appRowTile),
+
+                if (remainingRows.isNotEmpty) ...[
+                  if (_othersExpanded)
+                    Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Column(
+                        children: remainingRows.asMap().entries.map((entry) {
+                          final isLast = entry.key == remainingRows.length - 1;
+                          return Column(
+                            children: [
+                              _appRowTile(entry.value),
+                              if (!isLast)
+                                Divider(
+                                  color: _cardBorder.withOpacity(0.3),
+                                  height: 1,
+                                  indent: 48,
+                                ),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+
+                  SizedBox(height: 10),
+
+                  GestureDetector(
+                    onTap: () {
+                      setState(() {
+                        _othersExpanded = !_othersExpanded;
+                      });
+                    },
+                    behavior: HitTestBehavior.opaque,
+                    child: Container(
+                      width: double.infinity,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _bgLighter.withOpacity(0.5),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 28,
+                            height: 28,
+                            decoration: BoxDecoration(
+                              color: _accentCyan.withOpacity(0.12),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Icon(
+                              _othersExpanded
+                                  ? Icons.keyboard_arrow_up_rounded
+                                  : Icons.apps_rounded,
+                              color: _accentCyan,
+                              size: 16,
+                            ),
+                          ),
+
+                          SizedBox(width: 10),
+
+                          Expanded(
+                            child: Text(
+                              _othersExpanded
+                                  ? "Hide Apps"
+                                  : "View All (${remainingRows.length} more apps)",
+                              style: TextStyle(
+                                color: _accentCyan,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+
+                          Icon(
+                            _othersExpanded
+                                ? Icons.keyboard_arrow_up_rounded
+                                : Icons.keyboard_arrow_down_rounded,
+                            color: _accentCyan,
+                            size: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+
                 if (total.isNotEmpty) ...[
-                  const Divider(color: Color(0xFFDDDDDD), height: 20),
+                  Divider(color: _cardBorder, height: 20),
                   Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text("Total screen time",
+                        Text("Total screen time",
                             style: TextStyle(
-                                color: Colors.black,
+                                color: _textPrimary,
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600)),
                         Container(
-                          padding: const EdgeInsets.symmetric(
+                          padding: EdgeInsets.symmetric(
                               horizontal: 10, vertical: 4),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF4CAF50).withOpacity(0.12),
+                            color: Colors.blue.withOpacity(0.15),
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Text(total,
-                              style: const TextStyle(
-                                  color: Color(0xFF2E7D32),
+                              style: TextStyle(
+                                  color: Colors.blue,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w700)),
                         ),
                       ]),
-                ],
-                if (othersRows.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  GestureDetector(
-                    onTap: () =>
-                        setState(() => _othersExpanded = !_othersExpanded),
-                    behavior: HitTestBehavior.opaque,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFEDE9FB),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(children: [
-                        Container(
-                          width: 28, height: 28,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF48249A).withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Icon(Icons.apps_rounded,
-                              color: Color(0xFF48249A), size: 16),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            "Others (${othersRows.length} "
-                                "app${othersRows.length > 1 ? 's' : ''}"
-                                " · < 1 min each)",
-                            style: const TextStyle(
-                                color: Color(0xFF48249A),
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                        Icon(
-                          _othersExpanded
-                              ? Icons.keyboard_arrow_up_rounded
-                              : Icons.keyboard_arrow_down_rounded,
-                          color: const Color(0xFF48249A),
-                          size: 20,
-                        ),
-                      ]),
-                    ),
-                  ),
-                  if (_othersExpanded) ...[
-                    const SizedBox(height: 6),
-                    Container(
-                      constraints: const BoxConstraints(maxHeight: 260),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFDDD8F0)),
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: ListView.separated(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 8),
-                          shrinkWrap: true,
-                          itemCount: othersRows.length,
-                          separatorBuilder: (_, __) => const Divider(
-                              color: Color(0xFFF0EEF9), height: 1),
-                          itemBuilder: (_, i) => _appRowTile(othersRows[i]),
-                        ),
-                      ),
-                    ),
-                  ],
                 ],
               ],
           ]),
     );
   }
 
-  // ── Date strip ────────────────────────────────────────────────────────────
+  // ── Date range helper ─────────────────────────────────────────────────────
 
-  Future<void> _openCalendarPicker() async {
-    final now   = DateTime.now();
-    final first = _days.first;
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: _selectedDay,
-      firstDate: first,
-      lastDate: now,
-      builder: (ctx, child) => Theme(
-        data: Theme.of(ctx).copyWith(
-          colorScheme: const ColorScheme.light(
-            primary:   Color(0xFF48249A),
-            onPrimary: Colors.white,
-            surface:   Colors.white,
-            onSurface: Color(0xFF1A1A2E),
-          ),
-          dialogBackgroundColor: Colors.white,
-        ),
-        child: child!,
-      ),
-    );
-    if (picked != null && mounted) {
-      _subscribeDay(picked);
-    }
-  }
-
-  List<DateTime> get _visibleDays => _days.sublist(_days.length - 7);
-
-  Widget _buildDateStrip() {
-    final visible = _visibleDays;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(
-              _monthYearLabel(_selectedDay),
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Color(0xFF48249A),
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
-              ),
-            ),
-            const SizedBox(width: 6),
-            GestureDetector(
-              onTap: _openCalendarPicker,
-              child: Container(
-                width: 30, height: 30,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFEDE9FB),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(
-                  Icons.calendar_month_rounded,
-                  color: Color(0xFF48249A),
-                  size: 17,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: visible.map((day) {
-            final selected    = _dateKey(day) == _dateKey(_selectedDay);
-            final hasFirebase = _firebaseDaysWithData.contains(_dateKey(day));
-            final hasLocal    = _localDaysWithData.contains(_dateKey(day));
-            final isToday     = _isToday(day);
-
-            final Color ringColor = selected
-                ? const Color(0xFF48249A)
-                : (isToday || hasFirebase)
-                ? const Color(0xFF4CAF50)
-                : hasLocal
-                ? const Color(0xFF9C27B0)
-                : const Color(0xFFE0DDEA);
-
-            return Expanded(
-              child: GestureDetector(
-                onTap: () {
-                  if (!selected) _subscribeDay(day);
-                },
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      width: 40, height: 40,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: selected
-                            ? const Color(0xFF48249A)
-                            : Colors.white,
-                        border: Border.all(
-                          color: ringColor,
-                          width: selected ? 0 : 2.5,
-                        ),
-                        boxShadow: selected
-                            ? [
-                          BoxShadow(
-                            color: const Color(0xFF48249A)
-                                .withOpacity(0.25),
-                            blurRadius: 8,
-                            offset: const Offset(0, 3),
-                          )
-                        ]
-                            : null,
-                      ),
-                      child: Center(
-                        child: Text(
-                          day.day.toString(),
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: selected
-                                ? Colors.white
-                                : const Color(0xFF48249A),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      _shortDay(day),
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: selected
-                            ? const Color(0xFF48249A)
-                            : Colors.grey,
-                        fontWeight: selected
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }).toList(),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          _isToday(_selectedDay)
-              ? _isAndroid
-              ? "Today · uploading every 30 seconds"
-              : "Today · showing cloud data"
-              : _dayLabel(_selectedDay),
-          textAlign: TextAlign.center,
-          style: const TextStyle(fontSize: 11, color: Color(0xFF000000)),
-        ),
-      ],
-    );
-  }
+  List<DateTime> get _visibleDays =>
+      _days.sublist(_weekStartIndex, _weekStartIndex + 7);
 
   // ── Build ─────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFFFFFFFF),
+      backgroundColor: _bgDarkest,
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF48249A),
+        backgroundColor: Colors.transparent,
         elevation: 0,
+        leading: Padding(
+          padding: EdgeInsets.all(8.0),
+          child: GestureDetector(
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => ProfileScreen(
+                    userEmail: widget.userEmail,
+                    userName: widget.userName,
+                  ),
+                ),
+              ).then((_) {
+                _loadProfileImage();
+              });
+            },
+            child: Container(
+              decoration: BoxDecoration(
+                color: _accentCyan.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _accentCyan.withOpacity(0.3)),
+              ),
+              child: _profileImage != null
+                  ? ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.memory(
+                  _profileImage!,
+                  fit: BoxFit.cover,
+                ),
+              )
+                  : Center(
+                child: Text(
+                  _getInitials(widget.userName),
+                  style: TextStyle(
+                    color: _accentCyan,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
         title: Text(
-          _currentIndex == 0 ? "My Dashboard" : "Loved Ones",
-          style: const TextStyle(
-              color: Colors.white,
+          _currentIndex == 0
+              ? "${widget.userName}'s Dashboard"
+              : _currentIndex == 1
+              ? "Focus"
+              : _currentIndex == 2
+              ? "Wellness"
+              : "My People",
+          style: TextStyle(
+              color: _textPrimary,
               fontSize: 18,
-              fontWeight: FontWeight.w600),
+              fontWeight: FontWeight.w600,
+              letterSpacing: 1.0),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.logout_rounded, color: Colors.white),
-            tooltip: "Sign out",
-            onPressed: _signOut,
-          )
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              IconButton(
+                icon: Icon(
+                    _showNotificationsView ? Icons.close_rounded : Icons.notifications_none_rounded,
+                    color: _textPrimary
+                ),
+                tooltip: "Notifications",
+                onPressed: () {
+                  setState(() {
+                    _showNotificationsView = !_showNotificationsView;
+                  });
+                },
+              ),
+              if (_notificationCount > 0 && !_showNotificationsView)
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: Colors.redAccent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ],
       ),
-      body: SafeArea(
-        child: _currentIndex == 0
-            ? _buildMyReportTab()
-            : LovedOnesTab(
-          userEmail: widget.userEmail,
-          userName: widget.userName,
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [_bgDarkest, _bgLighter, _bgDarkest],
+          ),
+        ),
+        child: SafeArea(
+          child: _showNotificationsView
+              ? _buildNotificationsView()
+              : IndexedStack(
+            index: _currentIndex,
+            children: [
+              _buildMyReportTab(),
+              FocusScreen(usageContext: _usageContextForAi()),
+              SleepTimersTab(weeklyTotals: _weeklyTotals, usageContext: _usageContextForAi()),
+              LovedOnesTab(
+                userEmail: widget.userEmail,
+                userName: widget.userName,
+              ),
+            ],
+          ),
         ),
       ),
-      bottomNavigationBar: BottomNavigationBar(
-        backgroundColor: const Color(0xFF48249A),
-        selectedItemColor: const Color(0xFFFFFFFF),
-        unselectedItemColor: Colors.white70,
-        currentIndex: _currentIndex,
-        onTap: (i) => setState(() => _currentIndex = i),
-        items: const [
-          BottomNavigationBarItem(
-              icon: Icon(Icons.bar_chart_rounded), label: "My Report"),
-          BottomNavigationBarItem(
-              icon: Icon(Icons.favorite_outlined), label: "Loved Ones"),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: _cardBorder, width: 1)),
+        ),
+        child: BottomNavigationBar(
+          backgroundColor: _bgDarkest,
+          selectedItemColor: _accentCyan,
+          unselectedItemColor: _textSecondary,
+          elevation: 0,
+          currentIndex: _currentIndex,
+          type: BottomNavigationBarType.fixed,
+          onTap: (i) {
+            if (i == 4) {
+              _showMoreMenu();
+              return;
+            }
+            setState(() {
+              _currentIndex = i;
+              _showNotificationsView = false;
+            });
+          },
+          items: [
+            BottomNavigationBarItem(
+                icon: Icon(Icons.bar_chart_rounded), label: "My Report"),
+            BottomNavigationBarItem(
+                icon: Icon(Icons.track_changes_rounded), label: "Focus"),
+            BottomNavigationBarItem(
+                icon: Icon(Icons.psychology_rounded), label: "Wellness"),
+            BottomNavigationBarItem(
+                icon: Icon(Icons.favorite_outlined), label: "My People"),
+            BottomNavigationBarItem(
+                icon: Icon(Icons.menu_rounded), label: "More"),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _usageContextForAi() {
+    final todayKey = _dateKey(DateTime.now());
+    final total = _weeklyTotals[todayKey];
+    final apps = _appRows.take(5).map((a) => "${a.appName} ${a.duration}").join(", ");
+    final parts = <String>[
+      if (total != null) "screen time ${total ~/ 60}h ${total % 60}m",
+      if (_focusMinutes != null) "focus time ${_focusMinutes}m",
+      if (_pickups != null) "$_pickups pickups",
+      if (apps.isNotEmpty) "top apps: $apps",
+    ];
+    return parts.isEmpty ? "not available yet" : parts.join("; ");
+  }
+
+  /// One-tap way to switch the accessibility service off (and back on) so payment
+  /// apps stop blocking payments. Android only lets the app turn it off itself.
+  Future<void> _togglePaymentMode() async {
+    const usage = SafeChannel('com.example.untitled5/usage');
+    const perms = SafeChannel('com.example.untitled5/permissions');
+    bool on = false;
+    try {
+      on = await usage.invokeMethod<bool>('isAccessibilityServiceEnabled') ?? false;
+    } catch (_) {}
+    if (!mounted) return;
+
+    if (!on) {
+      // Already off: the only way back on is Android's accessibility page.
+      await usage.invokeMethod('openAccessibilitySettings');
+      return;
+    }
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _bgLighter,
+        title: Text("Turn on payment mode?", style: TextStyle(color: _textPrimary, fontSize: 17, fontWeight: FontWeight.w600)),
+        content: Text(
+          "This switches off ScreeBit's accessibility service so payment apps stop blocking payments. App timers won't close apps until you turn it back on.",
+          style: TextStyle(color: _textSecondary, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text("Cancel", style: TextStyle(color: _textSecondary))),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text("Turn on", style: TextStyle(color: _accentCyan, fontWeight: FontWeight.w600))),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await perms.invokeMethod('disableAccessibility');
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 10),
+      content: const Text("Payment mode is on. If payments are still blocked, restart your phone."),
+      action: SnackBarAction(
+        label: "Turn blocking back on",
+        onPressed: () => usage.invokeMethod('openAccessibilitySettings'),
+      ),
+    ));
+  }
+
+  void _showMoreMenu() {
+    Widget item(IconData icon, String title, String sub, VoidCallback onTap, {Color? color}) {
+      final c = color ?? _accentCyan;
+      return ListTile(
+        leading: Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(color: c.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+          child: Icon(icon, color: c, size: 20),
+        ),
+        title: Text(title, style: TextStyle(color: color ?? _textPrimary, fontWeight: FontWeight.w500)),
+        subtitle: sub.isEmpty ? null : Text(sub, style: TextStyle(color: _textSecondary, fontSize: 12)),
+        onTap: onTap,
+      );
+    }
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: _bgLighter,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.85),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 8),
+          Container(width: 40, height: 4, decoration: BoxDecoration(color: _cardBorder, borderRadius: BorderRadius.circular(2))),
+          const SizedBox(height: 8),
+          item(Icons.auto_awesome_rounded, "AI assistant", "Ask about your habits", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(
+              builder: (_) => AiAssistantScreen(userName: widget.userName, usageContext: _usageContextForAi()),
+            ));
+          }),
+          item(Icons.notifications_active_rounded, "Notification insights", "See what distracts you", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const NotificationInsightsScreen()));
+          }),
+          item(Icons.self_improvement_rounded, "Break reminders", "Breaks and limit warnings", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const BreakReminderScreen()));
+          }),
+          item(Icons.bedtime_rounded, "Sleep analysis", "Late-night use and bedtime habits", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const SleepAnalysisScreen()));
+          }),
+          item(Icons.emoji_events_rounded, "Detox challenges", "Goals and badges", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const DetoxScreen()));
+          }),
+          item(Icons.payments_rounded, "Payment mode", "Pause app blocking so payments work", () {
+            Navigator.pop(ctx);
+            _togglePaymentMode();
+          }),
+          item(Icons.shield_rounded, "Permissions", "Turn permissions on or off", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const PermissionsScreen()));
+          }),
+          item(Icons.person_rounded, "Profile settings", "Account, theme, help and privacy", () {
+            Navigator.pop(ctx);
+            Navigator.push(context, MaterialPageRoute(
+              builder: (_) => ProfileScreen(userEmail: widget.userEmail, userName: widget.userName),
+            )).then((_) => _loadProfileImage());
+          }),
+          item(Icons.logout_rounded, "Sign out", "", () {
+            Navigator.pop(ctx);
+            _signOut();
+          }, color: Colors.redAccent),
+          const SizedBox(height: 8),
+        ])),
+      ),
+    );
+  }
+
+  Widget _buildNotificationsView() {
+    return Padding(
+      padding: EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                "Notifications",
+                style: TextStyle(
+                  color: _textPrimary,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              if (_notificationsList.isNotEmpty)
+                Row(
+                  children: [
+                    if (_notificationCount > 0)
+                      IconButton(
+                        icon: Icon(Icons.done_all_rounded, color: _accentCyan),
+                        tooltip: "Mark all as read",
+                        onPressed: _markAllAsRead,
+                      ),
+                    IconButton(
+                      icon: Icon(Icons.delete_sweep_rounded, color: Colors.redAccent),
+                      tooltip: "Clear all",
+                      onPressed: _deleteAllNotifs,
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          SizedBox(height: 20),
+          if (_notificationsList.isEmpty)
+            Expanded(
+              child: Center(
+                child: Text(
+                  "No notifications yet",
+                  style: TextStyle(color: _textSecondary, fontSize: 14),
+                ),
+              ),
+            )
+          else
+            Expanded(
+              child: ListView.separated(
+                itemCount: _notificationsList.length,
+                separatorBuilder: (ctx, i) => SizedBox(height: 12),
+                itemBuilder: (ctx, i) {
+                  final notif = _notificationsList[i];
+                  return Container(
+                    padding: EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: _cardBackground,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: _cardBorder),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: notif['isNew'] ? _accentCyan.withOpacity(0.15) : Colors.green.withOpacity(0.15),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                              notif['isNew'] ? Icons.person_add_rounded : Icons.check_circle_rounded,
+                              color: notif['isNew'] ? _accentCyan : Colors.green,
+                              size: 20
+                          ),
+                        ),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                notif['email'],
+                                style: TextStyle(
+                                    color: _textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              SizedBox(height: 4),
+                              Text(
+                                notif['msg'],
+                                style: TextStyle(color: _textSecondary, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (notif['isNew'])
+                              IconButton(
+                                icon: Icon(Icons.mark_email_read_rounded, color: _accentCyan, size: 20),
+                                tooltip: "Mark as read",
+                                onPressed: () => _markAsRead(notif['email'], notif['type']),
+                                constraints: BoxConstraints(),
+                                padding: EdgeInsets.all(8),
+                              ),
+                            IconButton(
+                              icon: Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 20),
+                              tooltip: "Delete",
+                              onPressed: () => _deleteNotif(notif['email'], notif['type']),
+                              constraints: BoxConstraints(),
+                              padding: EdgeInsets.all(8),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
         ],
       ),
     );
@@ -1650,71 +2471,24 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _buildMyReportTab() {
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(20),
       child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // ── Greeting card ──────────────────────────────────────────────
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF7F6FC),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                    color: const Color(0xFF48249A).withOpacity(0.4)),
-              ),
-              child: Row(children: [
-                Container(
-                  width: 48, height: 48,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF4CAF50).withOpacity(0.15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.shield_outlined,
-                      color: Color(0xFF4CAF50), size: 26),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          "Hi, ${widget.userName} 👋",
-                          style: const TextStyle(
-                              color: Colors.deepPurple,
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _isAndroid
-                              ? "Tracking Active"
-                              : "Cloud View Active",
-                          style: const TextStyle(
-                              color: Color(0xFF48249A), fontSize: 13),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(widget.userEmail,
-                            style: const TextStyle(
-                                color: Colors.black, fontSize: 11),
-                            overflow: TextOverflow.ellipsis),
-                      ]),
-                ),
-              ]),
-            ),
 
-            const SizedBox(height: 20),
+            SizedBox(height: 20),
+            _buildDateCard(),
+            SizedBox(height: 16),
+            _buildWeeklyChart(),
+            SizedBox(height: 24),
             _buildOverviewCards(),
-            const SizedBox(height: 20),
+            SizedBox(height: 24),
 
             if (!_isAndroid) _buildIosBanner(),
 
-            _buildDateStrip(),
-            const SizedBox(height: 16),
-
             if (_isAndroid && _localLoaded && !_permissionGranted) ...[
               _buildPermissionCard(),
-              const SizedBox(height: 16),
+              SizedBox(height: 16),
             ],
 
             if (_isAndroid && _usingLocalData && _isToday(_selectedDay))
@@ -1725,1162 +2499,539 @@ class _DashboardState extends State<Dashboard> {
               _buildLocalPastBanner(),
 
             if (!_reportLoaded && _permissionGranted)
-              const Center(
+              Center(
                 child: Padding(
                   padding: EdgeInsets.symmetric(vertical: 32),
                   child: Column(children: [
                     CircularProgressIndicator(
-                        color: Color(0xFF4CAF50), strokeWidth: 2),
+                        color: _accentCyan, strokeWidth: 2),
                     SizedBox(height: 12),
                     Text("Loading your report…",
                         style:
-                        TextStyle(color: Colors.grey, fontSize: 13)),
+                        TextStyle(color: _textSecondary, fontSize: 13)),
                   ]),
                 ),
               )
             else if (_reportLoaded)
               _reportCard(),
 
-            const SizedBox(height: 14),
+            SizedBox(height: 16),
             _buildStatusChips(),
-            const SizedBox(height: 20),
-            _buildAiAnalysis(),
-            const SizedBox(height: 20),
+            SizedBox(height: 24),
+
+            if (_isAndroid) AppTimersCard(),
+
+            SizedBox(height: 20),
           ]),
     );
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SENTIMENT RESULT
+// APP USAGE TIMELINE SHEET
 // ─────────────────────────────────────────────────────────────────────────────
 
-class _SentimentResult {
-  final String sentiment;
-  final int score;
-  final String summary;
-  final List<String> tags;
-  final String mood;
+class _AppUsageTimelineSheet extends StatefulWidget {
+  final AppRow row;
+  final DateTime selectedDay;
+  final String dayLabel;
 
-  const _SentimentResult({
-    required this.sentiment,
-    required this.score,
-    required this.summary,
-    required this.tags,
-    required this.mood,
-  });
-
-  factory _SentimentResult.fromJson(Map<String, dynamic> j) =>
-      _SentimentResult(
-        sentiment: j['sentiment'] as String? ?? 'Neutral',
-        score:     (j['score'] as num?)?.toInt() ?? 50,
-        summary:   j['summary'] as String? ?? '',
-        tags: (j['tags'] as List<dynamic>?)
-            ?.map((e) => e.toString())
-            .toList() ??
-            [],
-        mood: j['mood'] as String? ?? '😐',
-      );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// FULL INSIGHT PAGE
-// ─────────────────────────────────────────────────────────────────────────────
-
-class _FullInsightPage extends StatefulWidget {
-  final List<MapEntry<String, int>> overused;
-  final List<AppRow> appRows;
-  final Map<String, dynamic> iconsMap;
-  final int totalMins;
-  final int? focusMinutes;
-  final int? pickups;
-  final String? screenTimeStatus;
-  final String? sleepImpactStatus;
-
-  const _FullInsightPage({
-    required this.overused,
-    required this.appRows,
-    required this.iconsMap,
-    this.totalMins = 0,
-    this.focusMinutes,
-    this.pickups,
-    this.screenTimeStatus,
-    this.sleepImpactStatus,
+  _AppUsageTimelineSheet({
+    required this.row,
+    required this.selectedDay,
+    required this.dayLabel,
   });
 
   @override
-  State<_FullInsightPage> createState() => _FullInsightPageState();
+  State<_AppUsageTimelineSheet> createState() => _AppUsageTimelineSheetState();
 }
 
-class _FullInsightPageState extends State<_FullInsightPage> {
-  String _aiAnalysis = '';
-  bool   _aiLoading  = true;
-  String _aiError    = '';
+class _AppUsageTimelineSheetState extends State<_AppUsageTimelineSheet> {
+  late final MethodChannel channel;
 
-  _SentimentResult? _sentiment;
-  bool   _sentimentLoading = true;
-  String _sentimentError   = '';
-
-  final FlutterTts _tts        = FlutterTts();
-  bool   _ttsPlaying           = false;
-  bool   _ttsPaused            = false;
-  String _selectedLanguage     = 'en-US';
-  final Map<String, String> _translationCache = {};
-  bool _translating            = false;
-
-  static const Map<String, String> _languages = {
-    'English':  'en-US',
-    'Hindi':    'hi-IN',
-    'Gujarati': 'gu-IN',
-  };
-
-  static const Map<String, String> _languageNames = {
-    'en-US': 'English',
-    'hi-IN': 'Hindi',
-    'gu-IN': 'Gujarati',
-  };
+  bool get _isDark => Theme.of(context).brightness == Brightness.dark;
+  Color get _bgDarkest => _isDark ? AppTheme.darkBgDarkest : AppTheme.lightBgDarkest;
+  Color get _bgLighter => _isDark ? AppTheme.darkBgLighter : AppTheme.lightBgLighter;
+  Color get _accentCyan => _isDark ? AppTheme.darkAccentCyan : AppTheme.lightAccentCyan;
+  Color get _textPrimary => _isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
+  Color get _textSecondary => _isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
+  Color get _cardBorder => _isDark ? AppTheme.darkCardBorder : AppTheme.lightCardBorder;
+  late Future<List<Map<String, dynamic>>> _sessionsFuture;
 
   @override
   void initState() {
     super.initState();
-    _fetchGeminiAnalysis();
-    _fetchSentimentAnalysis();
-    _initTts();
+    _sessionsFuture = _fetchAppSessions();
   }
 
-  @override
-  void dispose() {
-    _tts.stop();
-    super.dispose();
-  }
-
-  Future<void> _initTts() async {
-    await _tts.setLanguage(_selectedLanguage);
-    await _tts.setSpeechRate(0.5);
-    await _tts.setVolume(1.0);
-    await _tts.setPitch(1.0);
-
-    _tts.setStartHandler(() {
-      if (mounted) setState(() { _ttsPlaying = true; _ttsPaused = false; });
-    });
-    _tts.setCompletionHandler(() {
-      if (mounted) setState(() { _ttsPlaying = false; _ttsPaused = false; });
-    });
-    _tts.setCancelHandler(() {
-      if (mounted) setState(() { _ttsPlaying = false; _ttsPaused = false; });
-    });
-    _tts.setPauseHandler(() {
-      if (mounted) setState(() { _ttsPaused = true; _ttsPlaying = false; });
-    });
-    _tts.setContinueHandler(() {
-      if (mounted) setState(() { _ttsPaused = false; _ttsPlaying = true; });
-    });
-    _tts.setErrorHandler((_) {
-      if (mounted) setState(() { _ttsPlaying = false; _ttsPaused = false; });
-    });
-  }
-
-  Future<String> _getTextForLanguage(String langCode) async {
-    if (langCode == 'en-US') return _aiAnalysis;
-    if (_translationCache.containsKey(langCode)) {
-      return _translationCache[langCode]!;
-    }
-
-    final langName = _languageNames[langCode] ?? 'Hindi';
-    final prompt =
-    '''Translate the following wellness coaching message into $langName.
-Keep the tone warm, personal, and natural — as if a real wellness coach is speaking.
-Keep all app names (like Instagram, YouTube, WhatsApp, etc.) in English as they are.
-Keep time values translated naturally into $langName words.
-Return ONLY the translated text, nothing else.
-
-Text to translate:
-$_aiAnalysis''';
-
-    final translated =
-    await AiService.generate(prompt, temperature: 0.3, maxTokens: 400);
-    final result = translated.trim();
-    _translationCache[langCode] = result;
-    return result;
-  }
-
-  Future<void> _speak() async {
-    if (_aiAnalysis.isEmpty) return;
-    await _tts.stop();
-    await Future.delayed(const Duration(milliseconds: 150));
-
-    if (_selectedLanguage != 'en-US' &&
-        !_translationCache.containsKey(_selectedLanguage)) {
-      if (mounted) setState(() => _translating = true);
-    }
-
-    String textToSpeak;
+  Future<List<Map<String, dynamic>>> _fetchAppSessions() async {
+    channel = SafeChannel('com.example.untitled5/usage');
     try {
-      textToSpeak = await _getTextForLanguage(_selectedLanguage);
-    } catch (_) {
-      textToSpeak = _aiAnalysis;
-    } finally {
-      if (mounted) setState(() => _translating = false);
-    }
+      final dateKey = "${widget.selectedDay.year.toString().padLeft(4, '0')}-"
+          "${widget.selectedDay.month.toString().padLeft(2, '0')}-"
+          "${widget.selectedDay.day.toString().padLeft(2, '0')}";
 
-    if (!mounted) return;
-
-    final isAvailable = await _tts.isLanguageAvailable(_selectedLanguage);
-    if (!isAvailable && mounted) {
-      final langName = _languages.entries
-          .firstWhere((e) => e.value == _selectedLanguage)
-          .key;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-          '$langName language pack not installed on this device. '
-              'Falling back to English.',
-        ),
-        duration: const Duration(seconds: 3),
-      ));
-    }
-
-    await _tts.setLanguage(isAvailable ? _selectedLanguage : 'en-US');
-    await Future.delayed(const Duration(milliseconds: 100));
-    await _tts.speak(textToSpeak);
-  }
-
-  Future<void> _pause()  async => _tts.pause();
-  Future<void> _resume() async => _speak();
-
-  Future<void> _stop() async {
-    await _tts.stop();
-    if (mounted) setState(() { _ttsPlaying = false; _ttsPaused = false; });
-  }
-
-  Widget _buildTtsControls() {
-    if (_aiLoading || _aiError.isNotEmpty || _aiAnalysis.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(top: 14),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(children: [
-              const Icon(Icons.language_rounded,
-                  color: Colors.white70, size: 16),
-              const SizedBox(width: 8),
-              const Text("Language",
-                  style: TextStyle(color: Colors.white70, fontSize: 12)),
-              const SizedBox(width: 12),
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: _languages.entries.map((entry) {
-                      final selected = _selectedLanguage == entry.value;
-                      return GestureDetector(
-                        onTap: () async {
-                          await _stop();
-                          await Future.delayed(
-                              const Duration(milliseconds: 200));
-                          if (mounted) {
-                            setState(() => _selectedLanguage = entry.value);
-                          }
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          margin: const EdgeInsets.only(right: 8),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: selected
-                                ? Colors.white
-                                : Colors.white.withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: Text(entry.key,
-                              style: TextStyle(
-                                color: selected
-                                    ? const Color(0xFF48249A)
-                                    : Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                              )),
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 14),
-            Row(children: [
-              Expanded(
-                child: GestureDetector(
-                  onTap: _translating
-                      ? null
-                      : () async {
-                    if (_ttsPlaying) {
-                      await _pause();
-                    } else if (_ttsPaused) {
-                      await _resume();
-                    } else {
-                      await _speak();
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    decoration: BoxDecoration(
-                      color: _translating
-                          ? Colors.white.withOpacity(0.6)
-                          : Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: _translating
-                        ? const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          SizedBox(
-                            width: 16, height: 16,
-                            child: CircularProgressIndicator(
-                                color: Color(0xFF48249A),
-                                strokeWidth: 2),
-                          ),
-                          SizedBox(width: 8),
-                          Text("Translating…",
-                              style: TextStyle(
-                                  color: Color(0xFF48249A),
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700)),
-                        ])
-                        : Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            _ttsPlaying
-                                ? Icons.pause_rounded
-                                : _ttsPaused
-                                ? Icons.play_arrow_rounded
-                                : Icons.volume_up_rounded,
-                            color: const Color(0xFF48249A),
-                            size: 20,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            _ttsPlaying
-                                ? "Pause"
-                                : _ttsPaused
-                                ? "Resume"
-                                : "Read Aloud",
-                            style: const TextStyle(
-                                color: Color(0xFF48249A),
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700),
-                          ),
-                        ]),
-                  ),
-                ),
-              ),
-              if (_ttsPlaying || _ttsPaused) ...[
-                const SizedBox(width: 10),
-                GestureDetector(
-                  onTap: _stop,
-                  child: Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Icon(Icons.stop_rounded,
-                        color: Colors.white, size: 20),
-                  ),
-                ),
-              ],
-            ]),
-            if (_ttsPlaying) ...[
-              const SizedBox(height: 10),
-              Row(children: [
-                const SizedBox(
-                  width: 12, height: 12,
-                  child: CircularProgressIndicator(
-                      color: Colors.white70, strokeWidth: 2),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  "Speaking in ${_languages.entries.firstWhere((e) => e.value == _selectedLanguage).key}…",
-                  style: const TextStyle(
-                      color: Colors.white70, fontSize: 11),
-                ),
-              ]),
-            ],
-            if (!_translating &&
-                _selectedLanguage != 'en-US' &&
-                _translationCache.containsKey(_selectedLanguage)) ...[
-              const SizedBox(height: 8),
-              Row(children: [
-                const Icon(Icons.translate_rounded,
-                    color: Colors.white54, size: 13),
-                const SizedBox(width: 6),
-                Text(
-                  "AI-translated to "
-                      "${_languageNames[_selectedLanguage] ?? ''}",
-                  style: const TextStyle(
-                      color: Colors.white54, fontSize: 11),
-                ),
-              ]),
-            ],
-          ]),
-    );
-  }
-
-  String _nameForPkg(String pkg) {
-    for (final row in widget.appRows) {
-      if (row.packageName == pkg) return row.appName;
-    }
-    return pkg.split('.').last.replaceFirst(
-        pkg.split('.').last[0],
-        pkg.split('.').last[0].toUpperCase());
-  }
-
-  Uint8List? _iconForPkg(String pkg) {
-    final b64 = widget.iconsMap[pkg] as String? ?? '';
-    if (b64.isEmpty) return null;
-    try {
-      return base64Decode(b64);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  (String, Color, Color) _severityFor(int mins) => mins >= 60
-      ? ("Way Over Used", const Color(0xFFD32F2F), const Color(0xFFFFCDD2))
-      : ("High Usage", const Color(0xFFE65100), const Color(0xFFFFE0B2));
-
-  String _fmtMins(int mins) {
-    final h = mins ~/ 60;
-    final m = mins % 60;
-    if (h == 0) return "${m}m";
-    return "${h}h ${m.toString().padLeft(2, '0')}m";
-  }
-
-  String _tipForMins(int mins) => mins >= 60
-      ? "60+ min of continuous use detected. Take a long break — "
-      "stand up, stretch, and rest your eyes."
-      : "40–60 min of continuous use detected. Try a 5-minute break "
-      "before continuing.";
-
-  String _usageSummary() {
-    final buf = StringBuffer();
-    buf.writeln("Total screen time: ${_fmtMins(widget.totalMins)}");
-    if (widget.focusMinutes != null) {
-      buf.writeln("Focus time: ${_fmtMins(widget.focusMinutes!)}");
-    }
-    if (widget.pickups != null) {
-      buf.writeln("Pickups: ${widget.pickups}");
-    }
-    if (widget.screenTimeStatus != null) {
-      buf.writeln("Screen time status: ${widget.screenTimeStatus}");
-    }
-    if (widget.sleepImpactStatus != null) {
-      buf.writeln("Sleep impact: ${widget.sleepImpactStatus}");
-    }
-    if (widget.overused.isNotEmpty) {
-      buf.writeln("Extended continuous use detected in:");
-      for (final e in widget.overused) {
-        buf.writeln(
-            "  - ${_nameForPkg(e.key)}: ${_fmtMins(e.value)} without break");
-      }
-    }
-    return buf.toString();
-  }
-
-  Future<bool> _checkNetwork() async {
-    try {
-      await http
-          .get(Uri.parse('https://www.google.com'))
-          .timeout(const Duration(seconds: 6));
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> _fetchGeminiAnalysis() async {
-    setState(() {
-      _aiLoading  = true;
-      _aiError    = '';
-      _aiAnalysis = '';
-      _translationCache.clear();
-    });
-    final hasNetwork = await _checkNetwork();
-    if (!hasNetwork) {
-      if (mounted) {
-        setState(() {
-          _aiError   =
-          'No internet connection. Please check your WiFi or mobile data and try again.';
-          _aiLoading = false;
-        });
-      }
-      return;
-    }
-    try {
-      final prompt =
-      """You are a caring personal AI Wellness Coach. Based on the phone usage data below, write a short personal coaching message to the user. Cover these 4 things in order:
-
-1. 💬 What their usage today says about them (be honest but kind)
-2. ⚠️ One specific concern based on their actual apps and screen time
-3. 😴 Whether their usage will affect their sleep or health tonight
-4. 💪 One very specific actionable advice just for them based on their data
-
-Rules:
-- Talk directly to the user as "you"
-- Mention their actual app names and times
-- Keep total response under 100 words
-- Sound like a real coach, not a robot
-- No bullet points, write as natural flowing sentences
-
-USAGE DATA:
-${_usageSummary()}""";
-
-      final text = await AiService.generate(
-          prompt, temperature: 0.7, maxTokens: 350);
-      if (mounted) {
-        setState(() { _aiAnalysis = text.trim(); _aiLoading = false; });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() { _aiError = 'AI error: $e'; _aiLoading = false; });
-      }
-    }
-  }
-
-  Future<void> _fetchSentimentAnalysis() async {
-    setState(() {
-      _sentimentLoading = true;
-      _sentimentError   = '';
-      _sentiment        = null;
-    });
-    final hasNetwork = await _checkNetwork();
-    if (!hasNetwork) {
-      if (mounted) {
-        setState(() {
-          _sentimentError   =
-          'No internet connection. Please check your WiFi or mobile data and try again.';
-          _sentimentLoading = false;
-        });
-      }
-      return;
-    }
-    try {
-      final prompt =
-      """Analyse this phone usage and reply with ONLY a JSON object. No text before or after. No markdown. No backticks. Start your reply with { and end with }.
-
-{"sentiment":"Positive or Neutral or Negative","score":0-100,"summary":"one sentence about their habits","mood":"one emoji","tags":["tag1","tag2"]}
-
-Tags pick 2-3 from: Great Balance, Doom Scrolling Risk, Good Focus, Sleep Risk, Overuse Detected, Healthy Habits, Too Many Pickups, Productive Day, Rest Needed, Eye Strain Risk.
-
-DATA: ${_usageSummary()}""";
-
-      final raw = await AiService.generate(
-          prompt, temperature: 0.2, maxTokens: 200);
-      if (!mounted) return;
-
-      final cleaned = raw
-          .replaceAll('```json', '')
-          .replaceAll('```', '')
-          .replaceAll('\n', ' ')
-          .trim();
-      final start = cleaned.indexOf('{');
-      final end   = cleaned.lastIndexOf('}');
-
-      if (start == -1 || end == -1 || end <= start) {
-        final fallback = {
-          'sentiment': 'Neutral',
-          'score':     50,
-          'summary':   'Could not analyse sentiment. Please retry.',
-          'mood':      '😐',
-          'tags':      ['Retry Needed'],
-        };
-        if (mounted) {
-          setState(() {
-            _sentiment        = _SentimentResult.fromJson(fallback);
-            _sentimentLoading = false;
-          });
-        }
-        return;
-      }
-
-      final parsed = jsonDecode(cleaned.substring(start, end + 1))
-      as Map<String, dynamic>;
-      if (mounted) {
-        setState(() {
-          _sentiment        = _SentimentResult.fromJson(parsed);
-          _sentimentLoading = false;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _sentimentError   = 'Sentiment error: $e';
-          _sentimentLoading = false;
-        });
-      }
-    }
-  }
-
-  Widget _legendBadge(String label, Color textColor, Color bgColor) =>
-      Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: bgColor,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: textColor.withOpacity(0.4)),
-        ),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Container(
-            width: 8, height: 8,
-            decoration:
-            BoxDecoration(color: textColor, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 6),
-          Text(label,
-              style: TextStyle(
-                  color: textColor,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600)),
-        ]),
+      final result = await channel.invokeMethod<String>(
+        'getAppSessions',
+        {
+          'packageName': widget.row.packageName,
+          'dateKey': dateKey,
+        },
       );
 
-  Color _sentimentPrimary() {
-    if (_sentiment == null) return Colors.grey;
-    switch (_sentiment!.sentiment) {
-      case 'Positive': return const Color(0xFF2E7D32);
-      case 'Negative': return const Color(0xFFB71C1C);
-      default:         return const Color(0xFFE65100);
+      if (result != null) {
+        final json = jsonDecode(result) as Map<String, dynamic>;
+        final sessionsArray = json['sessions'] as List?;
+        if (sessionsArray != null) {
+          return List<Map<String, dynamic>>.from(
+            sessionsArray.map((s) => Map<String, dynamic>.from(s as Map)),
+          );
+        }
+      }
+      return [];
+    } catch (e) {
+      debugPrint('Error fetching sessions: $e');
+      return [];
     }
-  }
-
-  Color _sentimentBg() {
-    if (_sentiment == null) return const Color(0xFFF5F5F5);
-    switch (_sentiment!.sentiment) {
-      case 'Positive': return const Color(0xFFE8F5E9);
-      case 'Negative': return const Color(0xFFFFEBEE);
-      default:         return const Color(0xFFFFF3E0);
-    }
-  }
-
-  Color _sentimentBar() {
-    if (_sentiment == null) return Colors.grey;
-    final score = _sentiment!.score;
-    if (score >= 70) return const Color(0xFF4CAF50);
-    if (score >= 40) return const Color(0xFFFFA726);
-    return const Color(0xFFE53935);
-  }
-
-  Widget _buildSentimentCard() {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFEEEEEE)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.06),
-            blurRadius: 16,
-            offset: const Offset(0, 4),
-          )
-        ],
-      ),
-      child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: const BoxDecoration(
-                color: Color(0xFF48249A),
-                borderRadius: BorderRadius.only(
-                  topLeft:  Radius.circular(20),
-                  topRight: Radius.circular(20),
-                ),
-              ),
-              child: Row(children: [
-                Container(
-                  width: 42, height: 42,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(Icons.psychology_rounded,
-                      color: Colors.white, size: 24),
-                ),
-                const SizedBox(width: 12),
-                const Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text("Behaviour Sentiment",
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700)),
-                        Text("AI-powered analysis of your digital habits",
-                            style: TextStyle(
-                                color: Colors.white60, fontSize: 11)),
-                      ]),
-                ),
-                if (!_sentimentLoading)
-                  GestureDetector(
-                    onTap: _fetchSentimentAnalysis,
-                    child: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.15),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: const Icon(Icons.refresh_rounded,
-                          color: Colors.white, size: 16),
-                    ),
-                  ),
-              ]),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: _sentimentLoading
-                  ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Column(children: [
-                      CircularProgressIndicator(
-                          color: Color(0xFF48249A), strokeWidth: 2),
-                      SizedBox(height: 12),
-                      Text("Analysing your behaviour…",
-                          style: TextStyle(
-                              color: Colors.grey, fontSize: 13)),
-                    ]),
-                  ))
-                  : _sentimentError.isNotEmpty
-                  ? Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(Icons.error_outline_rounded,
-                        color: Colors.redAccent, size: 18),
-                    const SizedBox(width: 8),
-                    Expanded(
-                        child: Text(_sentimentError,
-                            style: const TextStyle(
-                                color: Colors.redAccent,
-                                fontSize: 12))),
-                  ])
-                  : _sentiment == null
-                  ? const SizedBox.shrink()
-                  : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(children: [
-                      Container(
-                        width: 56, height: 56,
-                        decoration: BoxDecoration(
-                          color: _sentimentBg(),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Center(
-                            child: Text(_sentiment!.mood,
-                                style: const TextStyle(
-                                    fontSize: 28))),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                            crossAxisAlignment:
-                            CrossAxisAlignment.start,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 10, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: _sentimentBg(),
-                                  borderRadius:
-                                  BorderRadius.circular(20),
-                                  border: Border.all(
-                                      color: _sentimentPrimary()
-                                          .withOpacity(0.3)),
-                                ),
-                                child: Text(_sentiment!.sentiment,
-                                    style: TextStyle(
-                                        color: _sentimentPrimary(),
-                                        fontSize: 13,
-                                        fontWeight:
-                                        FontWeight.w800)),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(_sentiment!.summary,
-                                  style: const TextStyle(
-                                      color: Colors.black87,
-                                      fontSize: 12,
-                                      height: 1.4)),
-                            ]),
-                      ),
-                    ]),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment:
-                      MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text("Wellness Score",
-                            style: TextStyle(
-                                color: Colors.black,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600)),
-                        Text("${_sentiment!.score}/100",
-                            style: TextStyle(
-                                color: _sentimentBar(),
-                                fontSize: 13,
-                                fontWeight: FontWeight.w800)),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(6),
-                      child: LinearProgressIndicator(
-                        value: _sentiment!.score / 100,
-                        minHeight: 10,
-                        backgroundColor: const Color(0xFFEEEEEE),
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                            _sentimentBar()),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    const Text("Behaviour Tags",
-                        style: TextStyle(
-                            color: Colors.black,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: _sentiment!.tags.map((tag) {
-                        final isWarning = tag.contains('Risk') ||
-                            tag.contains('Doom') ||
-                            tag.contains('Overuse') ||
-                            tag.contains('Distracted') ||
-                            tag.contains('Strain') ||
-                            tag.contains('Needed') ||
-                            tag.contains('Too Many');
-                        final tagColor = isWarning
-                            ? const Color(0xFFE65100)
-                            : const Color(0xFF2E7D32);
-                        final tagBg = isWarning
-                            ? const Color(0xFFFFF3E0)
-                            : const Color(0xFFE8F5E9);
-                        return Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: tagBg,
-                            borderRadius:
-                            BorderRadius.circular(20),
-                            border: Border.all(
-                                color:
-                                tagColor.withOpacity(0.3)),
-                          ),
-                          child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  isWarning
-                                      ? Icons
-                                      .warning_amber_rounded
-                                      : Icons
-                                      .check_circle_outline_rounded,
-                                  color: tagColor,
-                                  size: 14,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(tag,
-                                    style: TextStyle(
-                                        color: tagColor,
-                                        fontSize: 12,
-                                        fontWeight:
-                                        FontWeight.w600)),
-                              ]),
-                        );
-                      }).toList(),
-                    ),
-                  ]),
-            ),
-          ]),
-    );
-  }
-
-  Widget _buildGeminiCard() {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF48249A), Color(0xFF7B2FBE)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF48249A).withOpacity(0.35),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          )
-        ],
-      ),
-      child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(children: [
-              Container(
-                width: 40, height: 40,
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Icon(Icons.auto_awesome_rounded,
-                    color: Colors.white, size: 22),
-              ),
-              const SizedBox(width: 12),
-              const Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text("AI Wellness Coach",
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.3)),
-                      Text("Personalised insights based on your usage",
-                          style: TextStyle(
-                              color: Colors.white60, fontSize: 11)),
-                    ]),
-              ),
-              if (!_aiLoading)
-                GestureDetector(
-                  onTap: () async {
-                    await _stop();
-                    _fetchGeminiAnalysis();
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.15),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.refresh_rounded,
-                        color: Colors.white, size: 16),
-                  ),
-                ),
-            ]),
-            const SizedBox(height: 16),
-            if (_aiLoading)
-              Center(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Column(children: [
-                    const SizedBox(
-                      width: 28, height: 28,
-                      child: CircularProgressIndicator(
-                          color: Colors.white, strokeWidth: 2.5),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      "Generating your wellness coaching…",
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.7),
-                          fontSize: 13),
-                    ),
-                  ]),
-                ),
-              )
-            else if (_aiError.isNotEmpty)
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(Icons.error_outline_rounded,
-                          color: Colors.white70, size: 18),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(_aiError,
-                            style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
-                                height: 1.5)),
-                      ),
-                    ]),
-              )
-            else
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Text(_aiAnalysis,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 13,
-                        height: 1.65,
-                        letterSpacing: 0.1)),
-              ),
-            _buildTtsControls(),
-          ]),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFFFFFFF),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF48249A),
-        elevation: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-          onPressed: () {
-            _stop();
-            Navigator.of(context).pop();
-          },
-        ),
-        title: const Text("Full Insight",
-            style: TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w600)),
+    return Container(
+      decoration: BoxDecoration(
+        color: _bgDarkest,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border(top: BorderSide(color: _cardBorder, width: 1)),
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildSentimentCard(),
-              _buildGeminiCard(),
-              const SizedBox(height: 4),
-              Row(children: [
-                _legendBadge("High Usage", const Color(0xFFE65100),
-                    const Color(0xFFFFE0B2)),
-                const SizedBox(width: 8),
-                _legendBadge("Way Over Used", const Color(0xFFD32F2F),
-                    const Color(0xFFFFCDD2)),
-              ]),
-              const SizedBox(height: 16),
-              ...widget.overused.map((entry) {
-                final pkg       = entry.key;
-                final mins      = entry.value;
-                final name      = _nameForPkg(pkg);
-                final iconBytes = _iconForPkg(pkg);
-                final severity  = _severityFor(mins);
-
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: severity.$2),
-                      boxShadow: [
-                        BoxShadow(
-                          color: severity.$2.withOpacity(0.10),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
-                        )
-                      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.row.appName,
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
                     ),
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(children: [
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(10),
-                              child: iconBytes != null
-                                  ? Image.memory(iconBytes,
-                                  width: 42,
-                                  height: 42,
-                                  fit: BoxFit.cover)
-                                  : Container(
-                                  width: 42, height: 42,
-                                  color: const Color(0xFFF3F0FB),
-                                  child: const Icon(Icons.android_rounded,
-                                      color: Colors.grey, size: 24)),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(name,
-                                        style: const TextStyle(
-                                            color: Colors.black,
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w700),
-                                        overflow: TextOverflow.ellipsis),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                        "Used ${_fmtMins(mins)} without a break",
-                                        style: TextStyle(
-                                            color: severity.$2,
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w500)),
-                                  ]),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: severity.$2,
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                              child: Text(severity.$1,
-                                  style: TextStyle(
-                                      color: severity.$3,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -0.2)),
-                            ),
-                          ]),
-                          const SizedBox(height: 12),
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: severity.$3,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Icon(Icons.lightbulb_outline_rounded,
-                                      color: severity.$2, size: 16),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                      child: Text(_tipForMins(mins),
-                                          style: TextStyle(
-                                              color: severity.$2,
-                                              fontSize: 12,
-                                              height: 1.5))),
-                                ]),
-                          ),
-                        ]),
                   ),
-                );
-              }),
-            ]),
+                ),
+                GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: _bgLighter,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      Icons.close_rounded,
+                      color: _textSecondary,
+                      size: 20,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(color: _cardBorder, height: 1),
+          Flexible(
+            child: SingleChildScrollView(
+              child: FutureBuilder<List<Map<String, dynamic>>>(
+                future: _sessionsFuture,
+                builder: (ctx, snapshot) {
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return Center(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 40),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(
+                              color: _accentCyan,
+                              strokeWidth: 2,
+                            ),
+                            SizedBox(height: 12),
+                            Text(
+                              "Loading timeline…",
+                              style: TextStyle(
+                                color: _textSecondary,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }
+
+                  if (snapshot.hasError) {
+                    return Container(
+                      margin: EdgeInsets.all(16),
+                      padding: EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: Colors.redAccent.withOpacity(0.1),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: Colors.redAccent.withOpacity(0.3),
+                        ),
+                      ),
+                      child: Text(
+                        "Unable to load session data",
+                        style: TextStyle(
+                          color: Colors.redAccent.withOpacity(0.8),
+                          fontSize: 12,
+                        ),
+                      ),
+                    );
+                  }
+
+                  final sessions = snapshot.data ?? [];
+
+                  if (sessions.isEmpty) {
+                    return Center(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 40),
+                        child: Text(
+                          "No sessions recorded",
+                          style: TextStyle(
+                            color: _textSecondary.withOpacity(0.7),
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+
+                  return _buildTimelineVisualization(sessions);
+                },
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
+
+  Widget _buildTimelineVisualization(List<Map<String, dynamic>> sessions) {
+    // keep sessions shorter than 1 minute too
+    final validSessions = sessions
+        .where((s) => ((s['durationMinutes'] as num?)?.toDouble() ?? 0.0) > 0)
+        .toList();
+
+    if (validSessions.isEmpty) {
+      return Padding(
+        padding: EdgeInsets.all(16),
+        child: Center(
+          child: Text(
+            "No active sessions recorded",
+            style: TextStyle(
+              color: _textSecondary.withOpacity(0.7),
+              fontSize: 13,
+            ),
+          ),
+        ),
+      );
+    }
+
+    double totalMinutes = 0.0;
+    for (final session in validSessions) {
+      totalMinutes += (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    final hourlyData = <int, double>{};
+    for (int i = 0; i < 24; i++) {
+      hourlyData[i] = 0.0;
+    }
+
+    for (final session in validSessions) {
+      final startMinutes = (session['startMinutes'] as num?)?.toDouble() ?? 0.0;
+      final durationMinutes = (session['durationMinutes'] as num?)?.toDouble() ?? 0.0;
+
+      if (startMinutes < 0 || startMinutes >= 1440 || durationMinutes <= 0) {
+        continue;
+      }
+
+      double endMinutes = startMinutes + durationMinutes;
+      if (endMinutes > 1440.0) {
+        endMinutes = 1440.0;
+      }
+
+      double currentMinute = startMinutes;
+
+      while (currentMinute < endMinutes) {
+        final currentHour = (currentMinute ~/ 60);
+        if (currentHour >= 24) break;
+
+        final hourEnd = (currentHour + 1) * 60.0;
+        final minutesInThisHour =
+            (endMinutes < hourEnd ? endMinutes : hourEnd) - currentMinute;
+
+        if (minutesInThisHour > 0) {
+          hourlyData[currentHour] =
+              (hourlyData[currentHour] ?? 0.0) + minutesInThisHour;
+        }
+        currentMinute += minutesInThisHour;
+      }
+    }
+
+    final maxMinutes = hourlyData.values.isEmpty
+        ? 60.0
+        : hourlyData.values.reduce((a, b) => a > b ? a : b);
+    final chartMax = maxMinutes <= 0 ? 60.0 : maxMinutes;
+    final dailyAverage = (totalMinutes / 7);
+
+    String formatMinutes(int mins) {
+      final hours = mins ~/ 60;
+      final remaining = mins % 60;
+      if (hours == 0) return "${remaining}m";
+      if (remaining == 0) return "${hours}h";
+      return "${hours}h ${remaining.toString().padLeft(2, '0')}m";
+    }
+
+    // Handles values under one minute (shows seconds instead of "0m")
+    String fmtPrecise(double mins) {
+      if (mins <= 0) return "0";
+      if (mins < 1) return "${(mins * 60).round().clamp(1, 59)}s";
+      return formatMinutes(mins.round());
+    }
+
+    return Padding(
+      padding: EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                "Screen Time",
+                style: TextStyle(
+                  color: _textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              SizedBox(height: 8),
+              Text(
+                fmtPrecise(totalMinutes),
+                style: TextStyle(
+                  color: _textPrimary,
+                  fontSize: 32,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.5,
+                ),
+              ),
+            ],
+          ),
+          SizedBox(height: 20),
+
+          SizedBox(
+            height: 160,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        width: 40,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              fmtPrecise(chartMax),
+                              style: TextStyle(
+                                color: _textSecondary,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            Text(
+                              fmtPrecise(chartMax / 2),
+                              style: TextStyle(
+                                color: _textSecondary,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            Text(
+                              "0",
+                              style: TextStyle(
+                                color: _textSecondary,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
+                            Container(height: 1, color: _cardBorder.withOpacity(0.5)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Positioned.fill(
+                  child: Padding(
+                    padding: EdgeInsets.only(left: 48),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: List.generate(24, (hour) {
+                        final mins = hourlyData[hour] ?? 0.0;
+                        final heightPercent = chartMax == 0
+                            ? 0.0
+                            : (mins / chartMax).clamp(0.0, 1.0);
+
+                        final barColor = mins > 0
+                            ? _accentCyan
+                            : _accentCyan.withOpacity(0.15);
+
+                        return Expanded(
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 1.5),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                if (mins > 0)
+                                  Padding(
+                                    padding: EdgeInsets.only(bottom: 2),
+                                    child: Text(
+                                      mins < 1 ? "<1" : mins.toStringAsFixed(0),
+                                      style: TextStyle(
+                                        color: _accentCyan,
+                                        fontSize: 7,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                Container(
+                                  width: double.infinity,
+                                  height: (heightPercent * 140).clamp(2.0, 140.0),
+                                  decoration: BoxDecoration(
+                                    color: barColor,
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(height: 12),
+
+          Padding(
+            padding: EdgeInsets.only(left: 40),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text("12 AM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("6 AM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("12 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("6 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+                Text("11 PM", style: TextStyle(color: _textSecondary, fontSize: 11, fontWeight: FontWeight.w500)),
+              ],
+            ),
+          ),
+          SizedBox(height: 20),
+
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "Daily Average",
+                    style: TextStyle(
+                      color: _textSecondary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    fmtPrecise(dailyAverage),
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    "Sessions",
+                    style: TextStyle(
+                      color: _textSecondary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    validSessions.length.toString(),
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          SizedBox(height: 16),
+          Text(
+            "Updated today at ${DateTime.now().toString().substring(11, 16)}",
+            style: TextStyle(
+              color: _textSecondary,
+              fontSize: 12,
+              fontWeight: FontWeight.w400,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AppRow {
+  final String packageName;
+  final String appName;
+  final String duration;
+  final int durationMs;
+  final Uint8List? iconBytes;
+
+  AppRow({
+    required this.packageName,
+    required this.appName,
+    required this.duration,
+    required this.durationMs,
+    this.iconBytes,
+  });
 }

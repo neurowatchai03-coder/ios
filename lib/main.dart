@@ -1,13 +1,17 @@
+import 'safe_channel.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'login_screen.dart';
-import 'register_screen.dart';
-import 'dashboard.dart';
+import 'ai_service.dart';
+import 'theme_manager.dart';
+import 'permission_onboarding_screen.dart';
 
 // Only import workmanager on Android
 import 'package:workmanager/workmanager.dart' as wm
@@ -17,7 +21,7 @@ if (dart.library.html) 'stub_workmanager.dart';
 /// Lifecycle channel — Android only
 ////////////////////////////////////////////////////////////
 
-const _lifecycleChannel = MethodChannel('com.example.untitled5/lifecycle');
+const _lifecycleChannel = SafeChannel('com.example.untitled5/lifecycle');
 
 Future<void> notifyUserLoggedIn() async {
 if (defaultTargetPlatform != TargetPlatform.android) return;
@@ -56,10 +60,36 @@ frequency: const Duration(minutes: 15),
 constraints: wm.Constraints(
 networkType: wm.NetworkType.connected,
 ),
-existingWorkPolicy: wm.ExistingWorkPolicy.keep,
 );
 } catch (e) {
 debugPrint("WorkManager error: $e");
+}
+}
+
+////////////////////////////////////////////////////////////
+/// THEME NOTIFIER - Global theme state
+////////////////////////////////////////////////////////////
+
+class ThemeNotifier {
+static final ThemeNotifier _instance = ThemeNotifier._internal();
+
+factory ThemeNotifier() {
+return _instance;
+}
+
+ThemeNotifier._internal();
+
+final ValueNotifier<bool> isDarkTheme = ValueNotifier(true);
+
+Future<void> loadTheme() async {
+final prefs = await SharedPreferences.getInstance();
+isDarkTheme.value = prefs.getBool("isDarkTheme") ?? true;
+}
+
+Future<void> setTheme(bool isDark) async {
+isDarkTheme.value = isDark;
+final prefs = await SharedPreferences.getInstance();
+await prefs.setBool("isDarkTheme", isDark);
 }
 }
 
@@ -73,10 +103,12 @@ WidgetsFlutterBinding.ensureInitialized();
 // Keep Android navigation buttons visible
 await SystemChrome.setEnabledSystemUIMode(
 SystemUiMode.edgeToEdge,
-
 );
 
 await Firebase.initializeApp();
+
+// Load theme preference
+await ThemeNotifier().loadTheme();
 
 if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
 try {
@@ -98,10 +130,15 @@ const MyApp({super.key});
 
 @override
 Widget build(BuildContext context) {
+return ValueListenableBuilder<bool>(
+valueListenable: ThemeNotifier().isDarkTheme,
+builder: (context, isDark, _) {
 return MaterialApp(
 debugShowCheckedModeBanner: false,
-theme: ThemeData.dark(),
+theme: isDark ? AppTheme.getDarkTheme() : AppTheme.getLightTheme(),
 home: const SplashScreen(),
+);
+},
 );
 }
 }
@@ -118,52 +155,61 @@ State<SplashScreen> createState() => _SplashScreenState();
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+bool _started = false;
+
 @override
-void initState() {
-super.initState();
-_initAndNavigate();
+void didChangeDependencies() {
+super.didChangeDependencies();
+if (_started) return;
+_started = true;
+precacheImage(const AssetImage('assets/splash_logo.png'), context)
+.whenComplete(_initAndNavigate);
 }
 
 Future<void> _initAndNavigate() async {
 try {
+final minDelay = Future.delayed(const Duration(milliseconds: 2000));
 final prefs = await SharedPreferences.getInstance();
-final loggedIn  = prefs.getBool("loggedIn")   ?? false;
-final userEmail = prefs.getString("userEmail") ?? "";
-final userName  = prefs.getString("userName")  ?? "";
+// Session comes from Firebase Authentication, not a local flag.
+final authUser = FirebaseAuth.instance.currentUser;
+final loggedIn = authUser != null;
+final userEmail = (authUser?.email ?? "").toLowerCase();
+final userName = prefs.getString("userName") ?? authUser?.displayName ?? "";
+if (loggedIn && userEmail.isNotEmpty && prefs.getString("userEmail") != userEmail) {
+await prefs.setString("userEmail", userEmail);
+await prefs.setString("flutter.userEmail", userEmail);
+await prefs.setString("flutter.flutter.userEmail", userEmail);
+await prefs.setBool("loggedIn", true);
+}
 
+await minDelay;
 if (loggedIn && userEmail.isNotEmpty) {
-// Android-only background tasks
+if (!mounted) return;
+
 if (defaultTargetPlatform == TargetPlatform.android) {
 await ensureBackgroundTask();
 await notifyUserLoggedIn();
 }
 
-if (!mounted) return;
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(
-builder: (_) => Dashboard(
+builder: (_) => PermissionOnboardingScreen(
 userEmail: userEmail,
 userName: userName,
 ),
 ),
 );
-} else if (userEmail.isNotEmpty) {
+} else {
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
 MaterialPageRoute(builder: (_) => const LoginScreen()),
 );
-} else {
-if (!mounted) return;
-Navigator.of(context).pushReplacement(
-MaterialPageRoute(builder: (_) => const RegisterScreen()),
-);
 }
 } catch (e) {
 debugPrint("Splash init error: $e");
-// On any error, fallback to register screen
 if (!mounted) return;
 Navigator.of(context).pushReplacement(
-MaterialPageRoute(builder: (_) => const RegisterScreen()),
+MaterialPageRoute(builder: (_) => const LoginScreen()),
 );
 }
 }
@@ -176,6 +222,7 @@ body: SizedBox.expand(
 child: Image.asset(
 'assets/splash_logo.png',
 fit: BoxFit.cover,
+gaplessPlayback: true,
 ),
 ),
 );
